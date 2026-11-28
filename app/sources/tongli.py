@@ -20,6 +20,9 @@ from .common import (
 )
 
 
+TONGLI_NON_BOOK_PRODUCT = "東立商品系列別為精品"
+
+
 class TongLiSource:
     code = "tongli"
     name = "東立出版社"
@@ -83,6 +86,10 @@ class TongLiSource:
                     urls.append(absolute)
         self.latest_cursor = self.list_urls[0]
         records: list[BookRecord] = []
+        is_ignored = getattr(self, "ignored_product_filter", None)
+        if urls and is_ignored is not None:
+            should_skip = is_ignored()
+            urls = [url for url in urls if not should_skip(url)]
         for url in unique(urls)[: self.max_items]:
             polite_pause(0.35)
             try:
@@ -238,10 +245,17 @@ class TongLiSource:
 
     def _parse_detail(self, url: str, markup: str) -> BookRecord:
         page = parse_page(markup)
+        source_match = re.search(r"[?&][Bb][Dd]=([^&]+)", url)
+        detail_heading = re.search(r"(?m)^(?:漫畫|小說)書籍資料[ \t]*$", page.text)
+        if source_match and detail_heading:
+            # Only the current product's specifications count, not navigation,
+            # recommended merchandise, or mentions in the description.
+            product_specs = re.split(r"內容簡介|相關資訊|套書資料", page.text[detail_heading.end():], maxsplit=1)[0]
+            if re.search(r"(?m)^[ \t]*系列別[ \t]*[：:][ \t]*精品[ \t]*$", product_specs):
+                raise ValueError(TONGLI_NON_BOOK_PRODUCT)
         title_match = re.search(
             r"(?:漫畫|小說)書籍資料\s*\n([^\n]+)\n原文書名：", page.text
         )
-        source_match = re.search(r"[?&][Bb][Dd]=([^&]+)", url)
         if not title_match or not source_match:
             raise ValueError("東立商品頁缺少書名或商品編號")
         title = title_match.group(1).strip()

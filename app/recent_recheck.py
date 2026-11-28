@@ -16,7 +16,9 @@ from urllib.parse import parse_qs, urlencode, urljoin, urlsplit, urlunsplit
 from .db import transaction
 from .models import BookRecord
 from .sources.common import fetch_html, one_year_cutoff, parse_page, polite_pause
+from .sources.spp import SPP_NON_BOOK_PRODUCT, SPP_PRODUCT_CLOSED, SppProductClosed, is_closed_product_response
 from .sources.tohan_public import LOGIN_ERROR, PURE_EXCLUSION
+from .sources.tongli import TONGLI_NON_BOOK_PRODUCT
 
 INTERVAL_DAYS = 4
 PAGES = 15
@@ -28,11 +30,20 @@ SOURCES = ("tohan", "kadokawa", "tongli", "spp")
 TOHAN_EXCLUSIONS = frozenset({LOGIN_ERROR, PURE_EXCLUSION})
 # Static, application-owned literals used by both SQL candidate builders.
 EXCLUDED_REASONS_SQL = "('" + LOGIN_ERROR + "','" + PURE_EXCLUSION + "')"
+PRODUCT_EXCLUSIONS = {
+    "tohan": (LOGIN_ERROR, PURE_EXCLUSION),
+    "spp": (SPP_PRODUCT_CLOSED, SPP_NON_BOOK_PRODUCT),
+    "tongli": (TONGLI_NON_BOOK_PRODUCT,),
+}
 
 
 def active_retry_sql(code: str) -> str:
-    return (f" AND COALESCE(last_error,'') NOT IN {EXCLUDED_REASONS_SQL}"
-            if code == "tohan" else "")
+    reasons = PRODUCT_EXCLUSIONS.get(code)
+    return " AND COALESCE(last_error,'') NOT IN ('" + "','".join(reasons) + "')" if reasons else ""
+
+
+def is_terminal_product_error(code: str, error: str | None) -> bool:
+    return error in PRODUCT_EXCLUSIONS.get(code, ())
 
 
 def canonical_product(code: str, url: str) -> str | None:
@@ -92,7 +103,7 @@ def enqueue(code: str, urls: list[tuple[str, str | None, dict | None]], *, error
                      now + timedelta(days=1) if error else now))
                 count += max(cursor.rowcount, 0)
                 if error:
-                    if code == "tohan" and error in TOHAN_EXCLUSIONS:
+                    if is_terminal_product_error(code, error):
                         cursor.execute(
                             "UPDATE catalog_product_retries SET last_error=%s,status='ignored' "
                             "WHERE publisher_code=%s AND url_hash=%s AND "
@@ -115,6 +126,11 @@ def attach_failure_recorder(source) -> None:
     def record(url: str, error: str, seed: BookRecord | None = None, hint: str | None = None):
         enqueue(source.code, [(url, hint or getattr(seed, "media_type", None), asdict(seed) if seed else None)], error=error)
     source.record_product_failure = record
+    if source.code in {"spp", "tongli"}:
+        def build_ignored_filter():
+            ignored = ignored_product_urls(source.code)
+            return lambda url: canonical_product(source.code, url) in ignored
+        source.ignored_product_filter = build_ignored_filter
     if source.code == "tohan":
         source.known_excluded_keys = tohan_excluded_keys
         source.record_pure_exclusions = record_pure_exclusions
@@ -126,6 +142,17 @@ def attach_failure_recorder(source) -> None:
 
 def record_pure_exclusions(urls: list[str]) -> None:
     enqueue("tohan", [(url, None, None) for url in urls], error=PURE_EXCLUSION)
+
+
+def ignored_product_urls(code: str) -> set[str]:
+    reasons = PRODUCT_EXCLUSIONS[code]
+    placeholders = ",".join(["%s"] * len(reasons))
+    with transaction() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT source_url FROM catalog_product_retries "
+                           "WHERE publisher_code=%s AND status='ignored' "
+                           f"AND last_error IN ({placeholders})", (code, *reasons))
+            return {row["source_url"] for row in cursor.fetchall()}
 
 
 def tohan_excluded_keys() -> set[str]:
@@ -341,7 +368,7 @@ def claim_product(code: str, now: datetime) -> dict | None:
 
 def finish_product(row: dict, *, error: str | None = None, ignored: bool = False) -> None:
     days = min(2 ** min(row["attempts"] - 1, 3), 7)
-    excluded = row["publisher_code"] == "tohan" and error in TOHAN_EXCLUSIONS
+    excluded = is_terminal_product_error(row["publisher_code"], error)
     with transaction() as connection:
         with connection.cursor() as cursor:
             cursor.execute("UPDATE catalog_product_retries SET status=%s,last_error=%s,next_attempt_at=%s "
@@ -356,7 +383,12 @@ def fetch_product(source, row: dict) -> BookRecord | None:
     if canonical_product(code, url) != url:
         raise ValueError("待補抓網址不是核准的官方商品頁")
     polite_pause(1)
-    markup = fetch_html(url, timeout=20, attempts=1)
+    try:
+        markup = fetch_html(url, timeout=20, attempts=1)
+    except Exception as exc:
+        if code == "spp" and is_closed_product_response(exc):
+            raise SppProductClosed() from exc
+        raise
     if code == "chingwin":
         from .release_dates import parse_product, PublicationDateMissing
         from .sources.product_rating import rating_fields
@@ -382,7 +414,7 @@ def fetch_product(source, row: dict) -> BookRecord | None:
     if code == "kadokawa":
         record = source._parse_detail(url, markup, media_hint=row["media_hint"])
     elif code == "spp":
-        record, _ = source._parse_detail(url, markup, enforce_cutoff=False)
+        record, _ = source._parse_detail(url, markup, enforce_cutoff=False, report_exclusion=True)
     elif code == 'tohan':
         from .sources.tohan_public import UnsupportedTohanProduct, ExcludedTohanPure
         try:
@@ -438,7 +470,7 @@ def run_recent_rechecks(*, scan: bool = True) -> dict:
                     finish_product(row, ignored=record is None)
                 except Exception as exc:
                     finish_product(row, error=str(exc))
-                    if code == "tohan" and str(exc) in TOHAN_EXCLUSIONS:
+                    if is_terminal_product_error(code, str(exc)):
                         result["ignored"] += 1
                     else:
                         result["errors"].append(str(exc)[:1000])
