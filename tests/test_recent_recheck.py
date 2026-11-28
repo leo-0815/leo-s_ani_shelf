@@ -7,8 +7,11 @@ import unittest
 from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import date, datetime, timedelta
+from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.parse import urlencode
 
 from app import recent_recheck as recent
 from app.models import BookRecord
@@ -18,6 +21,18 @@ from app.sources.tongli import TongLiSource
 from app.sources.tohan import TohanSource
 from app.sources.spp import SppSource
 from tests.test_release_dates import Connection
+
+
+SPP_URL = "https://www.spp.com.tw/SalePage/Index/12182823"
+SPP_CLOSED_URL = "https://www.spp.com.tw/Errors/PageNotFoundContainer?" + urlencode({
+    "errMsg": "商品頁已關閉或不存在",
+})
+
+
+def spp_http_error(destination: str, code: int = 404) -> RuntimeError:
+    error = RuntimeError(f"HTTP {code}: {SPP_URL}")
+    error.__cause__ = HTTPError(destination, code, "HTTP error", {}, BytesIO())
+    return error
 
 
 class RecentQueueTests(unittest.TestCase):
@@ -118,6 +133,90 @@ class RecentQueueTests(unittest.TestCase):
         self.put(error="timeout")
         info = recent.backlog("kadokawa", self.now + timedelta(days=8))
         self.assertEqual(info, {"pending": 1, "failed": 1, "oldest_days": 8})
+
+    def test_spp_confirmed_closure_is_not_requeued_or_fetched_again(self):
+        records = [(SPP_URL, None, None)]
+        # A historical bare 404 is still eligible for a confirmatory check.
+        recent.enqueue("spp", records, now=self.now, error=f"HTTP 404: {SPP_URL}")
+        self.assertEqual(self.row()["status"], "pending")
+        row = recent.claim_product("spp", self.now + timedelta(days=1))
+        self.assertIsNotNone(row)
+        with patch.object(recent, "polite_pause"), patch.object(
+            recent, "fetch_html", side_effect=spp_http_error(SPP_CLOSED_URL)
+        ):
+            with self.assertRaises(recent.SppProductClosed) as closed:
+                recent.fetch_product(SppSource(), row)
+        recent.finish_product(row, error=str(closed.exception))
+        self.assertEqual(self.row()["status"], "ignored")
+        recent.enqueue("spp", records, error="transient timeout")
+        self.assertEqual(self.row()["last_error"], recent.SPP_PRODUCT_CLOSED)
+        self.assertEqual(recent.backlog("spp")["pending"], 0)
+        self.assertIsNone(recent.claim_product("spp", self.now + timedelta(days=10)))
+
+        source = SppSource()
+        recent.attach_failure_recorder(source)
+        with patch("app.sources.spp.fetch_html") as fetch:
+            self.assertEqual(source._fetch_catalog_batch([SPP_URL + "?lang=zh-TW"]), [])
+            fetch.assert_not_called()
+
+    def test_spp_daily_detects_closure_but_other_404s_stay_pending(self):
+        source = SppSource()
+        recent.attach_failure_recorder(source)
+        for destination, code in ((SPP_URL, 404), (SPP_CLOSED_URL, 503),
+                                  (SPP_CLOSED_URL.replace("www.spp.com.tw", "example.com"), 404)):
+            with patch("app.sources.spp.fetch_html", side_effect=spp_http_error(destination, code)):
+                self.assertEqual(source._fetch_catalog_batch([SPP_URL]), [(None, None)])
+            self.assertEqual(self.row()["status"], "pending")
+        source.errors.clear()
+        with patch("app.sources.spp.fetch_html", side_effect=spp_http_error(SPP_CLOSED_URL)):
+            self.assertEqual(source._fetch_catalog_batch([SPP_URL]), [(None, None)])
+        self.assertFalse(source.errors)
+        self.assertEqual(self.row()["status"], "ignored")
+
+    def test_spp_only_excludes_matching_product_with_an_official_category(self):
+        source = SppSource()
+        for category, expected in (("文學小說", recent.SPP_NON_BOOK_PRODUCT),
+                                   ("益智遊戲", recent.SPP_NON_BOOK_PRODUCT),
+                                   ("", "尖端商品頁缺少官方商品分類")):
+            data = {"Title": "測試商品", "Id": 12182823,
+                    "CategoryLevelName": {"Level1_ShopCategory_Name": category}}
+            markup = 'SalePageIndexViewModel"] = ' + json.dumps(data, ensure_ascii=False)
+            with patch.object(recent, "polite_pause"), patch.object(recent, "fetch_html", return_value=markup):
+                with self.assertRaisesRegex(ValueError, expected):
+                    recent.fetch_product(source, {"source_url": SPP_URL})
+        data["Id"] = 1
+        data["CategoryLevelName"]["Level1_ShopCategory_Name"] = "文學小說"
+        wrong_id = 'SalePageIndexViewModel"] = ' + json.dumps(data, ensure_ascii=False)
+        with self.assertRaisesRegex(ValueError, "商品頁編號不符"):
+            source._parse_detail(SPP_URL, wrong_id, report_exclusion=True)
+        data["Id"] = 12182823
+        for category, media_type in (("漫畫", "manga"), ("輕小說", "novel")):
+            data['CategoryLevelName']['Level1_ShopCategory_Name'] = category
+            record, _ = source._parse_detail(SPP_URL, 'SalePageIndexViewModel"] = ' + json.dumps(data),
+                                             report_exclusion=True)
+            self.assertEqual(record.media_type, media_type)
+
+    def test_tongli_primary_product_collectible_is_not_requeued(self):
+        url = "https://www.tongli.com.tw/BooksDetail.aspx?Bd=T026017A"
+        source = TongLiSource()
+        records = [(url, "manga", None)]
+        recent.enqueue("tongli", records, now=self.now)
+        row = recent.claim_product("tongli", self.now)
+        markup = "<h1>漫畫書籍資料</h1><div>測試畫報</div><li>系列別：精品</li><h2>內容簡介</h2>"
+        with patch.object(recent, "polite_pause"), patch.object(recent, "fetch_html", return_value=markup):
+            with self.assertRaisesRegex(ValueError, recent.TONGLI_NON_BOOK_PRODUCT) as excluded:
+                recent.fetch_product(source, row)
+        recent.finish_product(row, error=str(excluded.exception))
+        recent.enqueue("tongli", records, error="暫時失敗")
+        self.assertEqual(self.row()["status"], "ignored")
+        self.assertEqual(recent.backlog("tongli")["pending"], 0)
+        recent.attach_failure_recorder(source)
+        self.assertTrue(source.ignored_product_filter()(url + "&tracking=1"))
+
+        # The same label in recommendations proves nothing about the product.
+        book = ('<h1>漫畫書籍資料</h1><div>測試漫畫</div><div>原文書名：測試</div>'
+                '<div>內容簡介</div><div>相關資訊</div><div>系列別：精品</div>')
+        self.assertEqual(source._parse_detail(url, book).title, "測試漫畫")
 
 
 class RecentDiscoveryTests(unittest.TestCase):

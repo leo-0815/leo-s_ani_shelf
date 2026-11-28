@@ -8,6 +8,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 from dataclasses import replace
 from typing import Any, Iterator
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
 
 from ..models import BookRecord, detect_edition, extract_volume, infer_series_title
 from ..release_dates import product_record
@@ -19,6 +21,37 @@ from .common import (
     parse_page,
     parse_tables,
 )
+
+
+SPP_PRODUCT_CLOSED = "尖端商品頁已關閉或不存在"
+SPP_NON_BOOK_PRODUCT = "尖端官方分類不屬於漫畫或輕小說"
+
+
+class SppProductClosed(ValueError):
+    def __init__(self) -> None:
+        super().__init__(SPP_PRODUCT_CLOSED)
+
+
+class SppNonBookProduct(ValueError):
+    def __init__(self) -> None:
+        super().__init__(SPP_NON_BOOK_PRODUCT)
+
+
+def is_closed_product_response(error: Exception) -> bool:
+    """Require the publisher's specific product error page, not a bare 404."""
+    response = error if isinstance(error, HTTPError) else error.__cause__
+    if not isinstance(response, HTTPError) or response.code != 404:
+        return False
+    try:
+        target = urlsplit(response.geturl())
+    except ValueError:
+        return False
+    return (
+        target.scheme == "https"
+        and target.netloc == "www.spp.com.tw"
+        and target.path == "/Errors/PageNotFoundContainer"
+        and parse_qs(target.query).get("errMsg") == ["商品頁已關閉或不存在"]
+    )
 
 
 class SppSource:
@@ -189,9 +222,20 @@ class SppSource:
         self,
         urls: list[str],
     ) -> list[tuple[BookRecord | None, date | None]]:
+        is_ignored = getattr(self, "ignored_product_filter", None)
+        if urls and is_ignored is not None:
+            should_skip = is_ignored()
+            urls = [url for url in urls if not should_skip(url)]
+
         def fetch_one(url: str) -> tuple[BookRecord | None, date | None]:
             self._limiter.wait()
-            result = self._parse_detail(url, fetch_html(url, timeout=30, attempts=3))
+            try:
+                markup = fetch_html(url, timeout=30, attempts=3)
+            except Exception as exc:
+                if is_closed_product_response(exc):
+                    raise SppProductClosed() from exc
+                raise
+            result = self._parse_detail(url, markup, report_exclusion=True)
             from .common import product_success
             product_success(self, url)
             return result
@@ -219,6 +263,8 @@ class SppSource:
         url: str,
         markup: str,
         enforce_cutoff: bool = True,
+        *,
+        report_exclusion: bool = False,
     ) -> tuple[BookRecord | None, date | None]:
         marker = 'SalePageIndexViewModel"] = '
         position = markup.find(marker)
@@ -233,10 +279,17 @@ class SppSource:
         ).strip()
         # SellingStartDateTime may be preorder opening, not publication.
         release = None
-        if category not in {"漫畫", "輕小說"}:
-            return None, release
         if not title or not sale_page_id:
             raise ValueError("尖端商品頁缺少書名或商品編號")
+        if not category:
+            raise ValueError("尖端商品頁缺少官方商品分類")
+        if category not in {"漫畫", "輕小說"}:
+            if report_exclusion:
+                product_id = re.search(r"/SalePage/Index/(\d+)/?$", urlsplit(url).path, re.I)
+                if not product_id or product_id[1] != sale_page_id:
+                    raise ValueError("尖端商品頁編號不符，無法確認分類")
+                raise SppNonBookProduct()
+            return None, release
 
         description = parse_page(str(data.get("ShortDescription", ""))).flat_text
         book_number = self._field(description, r"書\s*號：\s*([A-Za-z0-9-]+)")
