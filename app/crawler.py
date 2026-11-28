@@ -207,6 +207,10 @@ def _run_job(
                 skipped = int(getattr(source, "skipped_count", 0))
                 totals["errors"] += fetch_errors
                 totals["skipped"] += skipped
+                for advisory in getattr(source, "advisories", [])[-10:]:
+                    message = f"{source.name} 需留意：{advisory}"
+                    messages.append(message)
+                    print(message, flush=True)
                 if fetch_errors:
                     messages.extend(
                         f"{source.name} 下載失敗：{message}"
@@ -255,7 +259,7 @@ def _refresh_known_releases(source: Any, totals: dict[str, int], messages: list[
         totals["discovered"] += result["checked"]
         totals["updated"] += result["updated"]
         totals["errors"] += len(result["errors"])
-        summary = f"{source.name} 日期回查：{result['checked']} 本、更新 {result['updated']} 本、日期未提供 {result['unconfirmed']} 本、失敗 {len(result['errors'])} 本"
+        summary = f"{source.name} 日期回查：{result['checked']} 本、更新 {result['updated']} 本、日期未提供 {result['unconfirmed']} 本、排除 {result.get('excluded', 0)} 本、失敗 {len(result['errors'])} 本"
         print(summary, flush=True)
         messages.append(summary)
         if result["errors"]:

@@ -23,6 +23,11 @@ from .common import (
 TONGLI_NON_BOOK_PRODUCT = "東立商品系列別為精品"
 
 
+class TongliNonBookProduct(ValueError):
+    def __init__(self) -> None:
+        super().__init__(TONGLI_NON_BOOK_PRODUCT)
+
+
 class TongLiSource:
     code = "tongli"
     name = "東立出版社"
@@ -252,7 +257,7 @@ class TongLiSource:
             # recommended merchandise, or mentions in the description.
             product_specs = re.split(r"內容簡介|相關資訊|套書資料", page.text[detail_heading.end():], maxsplit=1)[0]
             if re.search(r"(?m)^[ \t]*系列別[ \t]*[：:][ \t]*精品[ \t]*$", product_specs):
-                raise ValueError(TONGLI_NON_BOOK_PRODUCT)
+                raise TongliNonBookProduct()
         title_match = re.search(
             r"(?:漫畫|小說)書籍資料\s*\n([^\n]+)\n原文書名：", page.text
         )

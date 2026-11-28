@@ -7,7 +7,7 @@ from .config import get_settings
 from .crawler import get_job, run_incremental_sources
 from .db import ensure_schema
 from .rating_refresh import refresh_recent_ratings
-from .recent_recheck import run_recent_rechecks
+from .recent_recheck import recheck_failure_summary, run_recent_rechecks
 from .notifications import (
     NotificationError,
     crawl_status_event,
@@ -35,7 +35,7 @@ def main() -> None:
     try:
         recent_result = run_recent_rechecks()
     except Exception as exc:
-        recent_result = {"error": str(exc)}
+        recent_result = {"error": str(exc) or type(exc).__name__}
     email_failure = None
     try:
         email_result = deliver_email_notifications(
@@ -48,12 +48,11 @@ def main() -> None:
     except NotificationError as exc:
         email_failure = str(exc)
         email_result = {"enabled": True, "error": email_failure}
-    recent_warnings = [code for code, result in recent_result.items()
-                       if isinstance(result, dict) and result.get("warning")]
+    recent_failure = recheck_failure_summary(recent_result)
     status_job = dict(job)
-    if recent_result.get("error") or recent_warnings:
+    if recent_failure:
         status_job["status"] = "failed" if job.get("status") == "failed" else "partial"
-        status_job["message"] = "近期防漏複查需注意：" + (str(recent_result.get("error") or "") or "、".join(recent_warnings)) + "\n" + str(job.get("message") or "")
+        status_job["message"] = "近期防漏複查失敗：" + recent_failure + "\n" + str(job.get("message") or "")
     status_event = crawl_status_event(status_job)
     extra_events = [event for event in (status_event,) if event]
     if email_failure:
@@ -74,7 +73,7 @@ def main() -> None:
             indent=2,
         )
     )
-    if job.get("status") in {"partial", "failed"} or email_failure or recent_result.get("error") or recent_warnings:
+    if job.get("status") in {"partial", "failed"} or email_failure or recent_failure:
         raise SystemExit(1)
 
 

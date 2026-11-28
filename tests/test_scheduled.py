@@ -6,26 +6,42 @@ from app.scheduled import SCHEDULED_SOURCES
 
 
 class ScheduledSourceTests(unittest.TestCase):
-    def test_partial_or_recheck_warning_exits_red_after_notifications(self):
-        from contextlib import ExitStack
+    def test_only_current_errors_fail_daily_update_and_send_failure_notice(self):
+        from contextlib import ExitStack, redirect_stdout
+        from io import StringIO
+        import json
         from types import SimpleNamespace
         from unittest.mock import patch
         from app import scheduled
         settings = SimpleNamespace(public_url="https://example.test", discord_webhook_url="", notification_lead_days=(7,3,1,0))
-        for job_status, recent_result in (("partial", {}), ("completed", {"spp": {"warning": True}})):
-            with self.subTest(status=job_status), ExitStack() as stack:
+        backlog_only = {"spp": {"warning": True, "oldest_days": 27, "failed": 1, "errors": [], "scan": "completed"},
+                        "tongli": {"warning": True, "oldest_days": 27, "failed": 3, "errors": [], "scan": "not_due"}}
+        cases = (
+            ("completed", backlog_only, False),
+            ("partial", backlog_only, True),
+            ("failed", {}, True),
+            ("completed", {"spp": {"errors": ["HTTP 503"], "warning": True}}, True),
+            ("completed", {"tongli": {"scan": "partial", "errors": []}}, True),
+            ("completed", {"error": "database unavailable"}, True),
+        )
+        for job_status, recent_result, failure in cases:
+            with self.subTest(status=job_status, recent_result=recent_result), ExitStack() as stack:
                 for name, value in (("get_settings", settings), ("ensure_schema", None),
                     ("run_incremental_sources", 1), ("get_job", {"id": 1, "status": job_status}),
                     ("refresh_recent_ratings", {}), ("run_recent_rechecks", recent_result)):
                     stack.enter_context(patch.object(scheduled, name, return_value=value))
                 email = stack.enter_context(patch.object(scheduled, "deliver_email_notifications", return_value={}))
                 discord = stack.enter_context(patch.object(scheduled, "deliver_notifications", return_value={}))
-                status = stack.enter_context(patch.object(scheduled, "crawl_status_event", return_value=None))
-                with self.assertRaises(SystemExit) as exc:
+                stdout = stack.enter_context(redirect_stdout(StringIO()))
+                if failure:
+                    with self.assertRaises(SystemExit) as exc:
+                        scheduled.main()
+                    self.assertEqual(exc.exception.code, 1)
+                else:
                     scheduled.main()
-                self.assertEqual(exc.exception.code, 1)
                 email.assert_called_once(); discord.assert_called_once()
-                self.assertEqual(status.call_args.args[0]["status"], "partial")
+                self.assertEqual(len(discord.call_args.kwargs["extra_events"]), int(failure))
+                self.assertEqual(json.loads(stdout.getvalue())["recent_recheck"], recent_result)
 
     def test_daily_entry_refreshes_grades_before_notifications(self):
         from contextlib import ExitStack

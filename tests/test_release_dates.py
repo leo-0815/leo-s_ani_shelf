@@ -188,6 +188,36 @@ class ReleaseSqlTests(unittest.TestCase):
         self.assertEqual(self.one()["release_date"], self.base.release_date)
         self.assertEqual(self.dates(), 0)
 
+    def test_verified_closed_spp_page_is_excluded_not_failed_or_retried(self):
+        from io import BytesIO
+        from urllib.error import HTTPError
+        from urllib.parse import urlencode
+        from app.release_dates import DATE_EXCLUDED_PREFIX, revalidation_summary
+        url = "https://www.spp.com.tw/SalePage/Index/123"
+        self.db.execute("ALTER TABLE publishers ADD COLUMN name TEXT")
+        self.db.execute("INSERT INTO publishers (id, code, name) VALUES (2,'spp','尖端')")
+        upsert_book(replace(self.base, publisher_code="spp", source_url=url))
+        row = dict(self.db.execute("SELECT * FROM books WHERE publisher_id=2").fetchone())
+        error = RuntimeError("HTTP 404")
+        location = "https://www.spp.com.tw/Errors/PageNotFoundContainer?" + urlencode({
+            "errMsg": "商品頁已關閉或不存在",
+        })
+        error.__cause__ = HTTPError(location, 404, "Not Found", {}, BytesIO())
+        with patch("app.release_dates.candidates", return_value=[row]), \
+             patch("app.sources.common.fetch_html", side_effect=error):
+            result = refresh_source(SppSource())
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(result["excluded"], 1)
+        self.assertTrue(self.db.execute("SELECT last_error FROM book_release_checks").fetchone()[0].startswith(DATE_EXCLUDED_PREFIX))
+        self.assertEqual(candidates("spp", 20, datetime(2030, 10, 3)), [])
+        self.assertFalse(claim_attempt("spp", row["id"], datetime(2030, 10, 3), 20))
+        summary = next(item for item in revalidation_summary()["items"] if item["code"] == "spp")
+        self.assertEqual((summary["excluded_today"], summary["failed_today"], summary["incomplete_today"]), (1, 0, 0))
+
+    def test_bare_404_is_not_terminal_for_publication_checks(self):
+        from app.release_dates import _non_book_or_closed_reason
+        self.assertIsNone(_non_book_or_closed_reason("spp", RuntimeError("HTTP 404")))
+
 class ReleaseParserTests(unittest.TestCase):
     def row(self, code, key, url):
         return dict(publisher_code=code, source_key=key, source_url=url, media_type="novel",
