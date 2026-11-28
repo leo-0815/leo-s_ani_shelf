@@ -245,6 +245,10 @@ def finish_scan(code: str, now: datetime, pages: int, queued: int, error: str | 
                            "WHERE publisher_code=%s", (error[:1000] if error else None, pages, queued, error, now, code))
 
 
+class ScanBudgetExhausted(TimeoutError):
+    """This pass reached its configured wall-clock budget, not a remote timeout."""
+
+
 def scan_recent(source, *, deadline: float, progress: dict | None = None) -> dict:
     """Always starts at page one; no historical cursor is read or advanced."""
     code = source.code
@@ -253,7 +257,7 @@ def scan_recent(source, *, deadline: float, progress: dict | None = None) -> dic
 
     def save(url: str, hint: str | None = None):
         if time.monotonic() >= deadline:
-            raise TimeoutError("近期複查達到執行時間上限，下次仍從近期第一頁重掃")
+            raise ScanBudgetExhausted("近期複查達到執行時間上限，下次仍從近期第一頁重掃")
         polite_pause(0.6)
         markup = fetch_html(url, timeout=20, attempts=1)
         result["pages"] += 1
@@ -333,7 +337,7 @@ def scan_recent(source, *, deadline: float, progress: dict | None = None) -> dic
                             pending.append((hint, page_url))
     elif code == "spp":
         if time.monotonic() >= deadline:
-            raise TimeoutError("近期複查時間不足")
+            raise ScanBudgetExhausted("近期複查時間不足")
         urls = source._recent_catalog_urls(SPP_ITEMS)
         if not urls:
             raise ValueError("尖端近期 sitemap 沒有商品，不標記複查完成")
@@ -483,6 +487,9 @@ def run_recent_rechecks(*, scan: bool = True) -> dict:
                 scan_recent(source, deadline=deadline, progress=progress)
                 result.update(progress, scan="completed")
                 finish_scan(code, datetime.utcnow(), progress["pages"], progress["queued"], None)
+            except ScanBudgetExhausted as exc:
+                result.update(progress, scan="budget_deferred", advisory=str(exc))
+                finish_scan(code, datetime.utcnow(), progress["pages"], progress["queued"], str(exc))
             except Exception as exc:
                 result["scan"] = "partial"
                 result["errors"].append(str(exc)[:1000])
@@ -496,6 +503,16 @@ def run_recent_rechecks(*, scan: bool = True) -> dict:
         print(f"[recent-recheck] {code}: scan={result['scan']}, checked={result['checked']}, "
               f"pending={result['pending']}, errors={len(result['errors'])}", flush=True)
     return results
+
+
+def recheck_failure_summary(results: dict) -> str:
+    """Only errors from this run are failures; backlog age is advisory."""
+    if results.get("error"):
+        return str(results["error"])
+    return "、".join(
+        code for code, result in results.items()
+        if isinstance(result, dict) and (result.get("errors") or result.get("scan") == "partial")
+    )
 
 
 def main() -> None:
@@ -513,7 +530,7 @@ def main() -> None:
         ensure_schema()
         result = run_recent_rechecks()
     print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
-    if not args.status and any(row.get("warning") for row in result.values()):
+    if not args.status and recheck_failure_summary(result):
         raise SystemExit(1)
 
 

@@ -86,6 +86,17 @@ class TohanRecoveryTests(unittest.TestCase):
         fetch.assert_called_once_with(LIST)
         self.assertEqual(source.errors, [])
 
+    @patch('app.sources.tohan.polite_pause')
+    @patch('app.sources.tohan.fetch_html', return_value=CARD)
+    def test_conflicting_list_types_are_advisory_when_kept_unknown(self, fetch, pause):
+        source = TohanSource()
+        source.pure_index_url = None
+        source.category_urls = (("manga", LIST), ("novel", LIST))
+        source.should_fetch_product = lambda url: False
+        self.assertEqual([row.media_type for row in source.collect()], ["unknown"])
+        self.assertFalse(source.errors)
+        self.assertIn('類型衝突', source.advisories[0])
+
     def test_sparse_seed_cannot_erase_existing_details_but_fills_cover(self):
         seed = public_seeds(LIST, CARD)['8768'].prepared()
         old = BookRecord('tohan', '8768', '完整書名', 'novel', URL, author='作者',

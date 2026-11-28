@@ -30,6 +30,7 @@ class TohanSource:
 
     def __init__(self) -> None:
         self.errors: list[str] = []
+        self.advisories: list[str] = []
         self.skipped_count = 0
 
     def excluded_keys(self, load) -> set[str]:
@@ -86,7 +87,7 @@ class TohanSource:
         from dataclasses import replace
         for key in conflicting:
             seeds[key] = replace(seeds[key], media_type='unknown')
-            self.errors.append(f"商品 {key} 的官方清單類型衝突，保留未知")
+            self.advisories.append(f"商品 {key} 的官方清單類型衝突，保留未知")
         self.latest_cursor = self.list_url
         records: list[BookRecord] = []
         upgrades = getattr(self, 'listing_upgrade_keys', set())

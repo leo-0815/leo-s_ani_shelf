@@ -253,7 +253,7 @@ async function loadReleaseChecks() {
   const node = $("#releaseCheckSummary");
   try {
     const data = await api("/api/release-checks");
-    node.innerHTML = `<p class="source-note">台北日期 ${escapeHtml(data.date)}；每日每家最多 20 本，與手動更新共用額度。摘要涵蓋全部書目，不受瀏覽偏好限制。</p><div class="release-check-grid">${data.items.map(item => `<article class="quality-card"><strong>${escapeHtml(item.name)}</strong><span>今日嘗試 ${item.attempted_today}/${item.daily_limit} · 確認 ${item.confirmed_today}</span><span>缺明確日期 ${item.undated_today} · 失敗 ${item.failed_today} · 未完成 ${item.incomplete_today}</span><span>最近嘗試：${escapeHtml(checkedLabel(item.last_attempt_at))}</span><span>最近確認：${escapeHtml(checkedLabel(item.last_confirmed_at))}</span></article>`).join("")}</div>`;
+    node.innerHTML = `<p class="source-note">台北日期 ${escapeHtml(data.date)}；每日每家最多 20 本，與手動更新共用額度。摘要涵蓋全部書目，不受瀏覽偏好限制。</p><div class="release-check-grid">${data.items.map(item => `<article class="quality-card"><strong>${escapeHtml(item.name)}</strong><span>今日嘗試 ${item.attempted_today}/${item.daily_limit} · 確認 ${item.confirmed_today}</span><span>缺明確日期 ${item.undated_today}${item.excluded_today ? ` · 排除 ${Number(item.excluded_today)}` : ""} · 失敗 ${item.failed_today} · 未完成 ${item.incomplete_today}</span><span>最近嘗試：${escapeHtml(checkedLabel(item.last_attempt_at))}</span><span>最近確認：${escapeHtml(checkedLabel(item.last_confirmed_at))}</span></article>`).join("")}</div>`;
   } catch (error) {
     node.innerHTML = '<p class="source-note">回查摘要暫時無法載入；其他資料品質資訊仍可使用。</p><button class="secondary" id="retryReleaseChecks">重試回查摘要</button>';
     $("#retryReleaseChecks").addEventListener("click", loadReleaseChecks);

@@ -35,6 +35,24 @@ def spp_http_error(destination: str, code: int = 404) -> RuntimeError:
     return error
 
 
+class RecentCliTests(unittest.TestCase):
+    def test_backlog_only_stays_visible_without_failing_the_manual_workflow(self):
+        backlog_only = {"tongli": {"warning": True, "oldest_days": 27, "errors": []}}
+        with patch("sys.argv", ["recent_recheck"]), patch("app.db.ensure_schema"), \
+                patch.object(recent, "run_recent_rechecks", return_value=backlog_only), \
+                patch("builtins.print") as emit:
+            recent.main()
+        self.assertEqual(json.loads(emit.call_args.args[0]), backlog_only)
+
+    def test_error_in_this_run_fails_the_manual_workflow(self):
+        real_error = {"spp": {"warning": True, "oldest_days": 0, "errors": ["HTTP 503"]}}
+        with patch("sys.argv", ["recent_recheck"]), patch("app.db.ensure_schema"), \
+                patch.object(recent, "run_recent_rechecks", return_value=real_error), \
+                patch("builtins.print"), self.assertRaises(SystemExit) as failed:
+            recent.main()
+        self.assertEqual(failed.exception.code, 1)
+
+
 class RecentQueueTests(unittest.TestCase):
     def setUp(self):
         self.db = sqlite3.connect(":memory:", detect_types=sqlite3.PARSE_DECLTYPES)
@@ -362,6 +380,22 @@ class RecentSafetyTests(unittest.TestCase):
             result = recent.run_recent_rechecks()
         self.assertEqual(order, ["retry", "scan", "retry"])
         self.assertEqual(result["kadokawa"]["scan"], "completed")
+
+    def test_scan_budget_defers_without_claiming_success_or_hiding_real_timeouts(self):
+        for exc, expected in ((recent.ScanBudgetExhausted("budget"), "budget_deferred"),
+                              (TimeoutError("remote timeout"), "partial")):
+            with self.subTest(scan=expected), \
+                 patch.object(recent, "SOURCES", ("kadokawa",)), \
+                 patch.object(recent, "claim_product", return_value=None), \
+                 patch.object(recent, "claim_scan", return_value=True), \
+                 patch.object(recent, "scan_recent", side_effect=exc), \
+                 patch.object(recent, "finish_scan") as finish, \
+                 patch.object(recent, "backlog", return_value={"pending": 2, "failed": 0, "oldest_days": 1}):
+                result = recent.run_recent_rechecks()
+            self.assertEqual(result["kadokawa"]["scan"], expected)
+            self.assertEqual(result["kadokawa"]["pending"], 2)
+            self.assertEqual(finish.call_args.args[-1], str(exc))
+            self.assertEqual(bool(recent.recheck_failure_summary(result)), expected == "partial")
 
 
 if __name__ == "__main__":

@@ -125,7 +125,7 @@ class ScheduleRecoveryTests(unittest.TestCase):
         for key in ('author','isbn','cover_url','list_price','release_date','release_checked_at','source_url','content_rating'):
             self.assertEqual(merged[key],old[key],key)
 
-    def test_all_schedule_paths_fail_catalog_fallback_is_degraded_not_fake_success(self):
+    def test_successful_catalog_fallback_is_advisory(self):
         source = SppSource()
         book = BookRecord('spp','6J001729','測試漫畫','manga','https://www.spp.com.tw/SalePage/Index/123')
         with (patch.object(schedule,'collect_official_schedule',side_effect=RuntimeError('HTTP 410')),
@@ -135,5 +135,34 @@ class ScheduleRecoveryTests(unittest.TestCase):
         self.assertEqual(rows,[book])
         urls.assert_called_once_with(80)
         self.assertIn('官方出書表不可用',source.schedule_error)
-        self.assertEqual(source.errors,[source.schedule_error])
+        self.assertFalse(source.errors)
+        self.assertIn("已使用商品頁備援", source.advisories[0])
+
+    def test_empty_catalog_fallback_still_fails(self):
+        source = SppSource()
+        with (patch.object(schedule, 'collect_official_schedule', side_effect=RuntimeError('HTTP 410')),
+              patch.object(source, '_recent_catalog_urls', return_value=[]),
+              patch.object(source, '_fetch_catalog_batch', return_value=[]),
+              self.assertRaisesRegex(RuntimeError, '備援未取得有效書目')):
+            source.collect()
+        self.assertFalse(source.advisories)
+
+    def test_optional_spp_sitemap_outage_preserves_official_schedule(self):
+        source = SppSource()
+        rows = self.parser(schedule.PUBLISH, self.table)
+        with (patch.object(schedule, 'collect_official_schedule', return_value=rows),
+              patch.object(source, '_recent_catalog_urls', side_effect=RuntimeError('HTTP 503'))):
+            self.assertEqual(source.collect(), rows)
+        self.assertFalse(source.errors)
+        self.assertIn('保留官方出書表', source.advisories[0])
+
+    def test_queue_write_error_is_not_mistaken_for_schedule_outage(self):
+        source = SppSource()
+        with (patch.object(schedule, 'collect_official_schedule', return_value=self.parser(schedule.PUBLISH, self.table)),
+              patch.object(source, '_recent_catalog_urls', return_value=['https://www.spp.com.tw/SalePage/Index/1']) as urls,
+              patch.object(source, '_fetch_catalog_batch', side_effect=RuntimeError('queue write error')),
+              self.assertRaisesRegex(RuntimeError, 'queue write error')):
+            source.collect()
+        urls.assert_called_once_with()
+        self.assertFalse(source.advisories)
 

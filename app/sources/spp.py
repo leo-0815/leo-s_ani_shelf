@@ -69,6 +69,7 @@ class SppSource:
     def __init__(self) -> None:
         self._limiter = RateLimiter(self.requests_per_second)
         self.errors: list[str] = []
+        self.advisories: list[str] = []
         self.skipped_count = 0
         self.schedule_error: str | None = None
 
@@ -101,13 +102,17 @@ class SppSource:
         from .spp_schedule import collect_official_schedule
         try:
             records = collect_official_schedule(self._parse_schedule)
-            records = self._enrich_schedule(records)
         except RuntimeError as exc:
-            self.schedule_error = f"官方出書表不可用，已使用商品頁備援：{exc}"
-            self.errors.append(self.schedule_error)
             # A bounded catalog fallback keeps known/new releases flowing during schedule outages.
+            self.schedule_error = f"官方出書表不可用：{exc}"
             urls = self._recent_catalog_urls(80)
             records = [record for record, _date in self._fetch_catalog_batch(urls) if record]
+            if not records:
+                raise RuntimeError(f"{self.schedule_error}；商品頁備援未取得有效書目") from exc
+            if not self.errors:
+                self.advisories.append(f"{self.schedule_error}；本輪已使用商品頁備援")
+        else:
+            records = self._enrich_schedule(records)
         dates = [record.release_date.isoformat() for record in records if record.release_date]
         if dates:
             self.latest_cursor = max(dates)
@@ -124,11 +129,11 @@ class SppSource:
 
     def _enrich_schedule(self, records: list[BookRecord]) -> list[BookRecord]:
         try:
-            details = {record.source_key: record for record, _release in
-                       self._fetch_catalog_batch(self._recent_catalog_urls()) if record}
-        except Exception as exc:
-            self.errors.append(f"尖端商品資料補充失敗（官方出書表仍保留）：{exc}")
+            urls = self._recent_catalog_urls()
+        except (RuntimeError, ValueError, OSError) as exc:
+            self.advisories.append(f"尖端補充商品清單不可用，保留官方出書表：{exc}")
             return records
+        details = {record.source_key: record for record, _release in self._fetch_catalog_batch(urls) if record}
         result = {}
         for scheduled in records:
             detail = details.pop(scheduled.source_key, None)

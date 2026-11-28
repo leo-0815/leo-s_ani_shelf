@@ -11,6 +11,7 @@ from .db import transaction
 from .models import BookRecord
 
 SOURCES = {"kadokawa", "chingwin", "spp", "tongli", "tohan"}
+DATE_EXCLUDED_PREFIX = "日期回查已結案："
 RELEASE_FIELDS = ("release_date", "release_precision", "release_status",
                   "release_date_source", "release_checked_at")
 DEFAULT_LIMIT = 20
@@ -30,23 +31,26 @@ def revalidation_summary(now: datetime | None = None) -> dict:
                 "SUM(CASE WHEN rc.attempted_at >= %s AND b.release_checked_at >= rc.attempted_at "
                 "AND b.release_date_source = 'product' AND rc.last_error IS NULL THEN 1 ELSE 0 END) AS confirmed_today, "
                 "SUM(CASE WHEN rc.attempted_at >= %s AND rc.last_error = %s THEN 1 ELSE 0 END) AS undated_today, "
+                "SUM(CASE WHEN rc.attempted_at >= %s AND rc.last_error LIKE %s THEN 1 ELSE 0 END) AS excluded_today, "
                 "SUM(CASE WHEN rc.attempted_at >= %s AND rc.last_error IS NOT NULL "
-                "AND rc.last_error <> %s THEN 1 ELSE 0 END) AS failed_today, "
+                "AND rc.last_error <> %s AND rc.last_error NOT LIKE %s THEN 1 ELSE 0 END) AS failed_today, "
                 "MAX(rc.attempted_at) AS last_attempt_at, MAX(b.release_checked_at) AS last_confirmed_at "
                 "FROM publishers p LEFT JOIN books b ON b.publisher_id = p.id "
                 "LEFT JOIN book_release_checks rc ON rc.book_id = b.id "
                 "WHERE p.code IN ('kadokawa', 'chingwin', 'spp', 'tongli', 'tohan') "
                 "GROUP BY p.id, p.code, p.name ORDER BY p.code",
-                (start, start, start, "Product page has no explicit publication date", start,
-                 "Product page has no explicit publication date"),
+                (start, start, start, "Product page has no explicit publication date",
+                 start, DATE_EXCLUDED_PREFIX + "%", start,
+                 "Product page has no explicit publication date", DATE_EXCLUDED_PREFIX + "%"),
             )
             rows = cursor.fetchall()
     items = []
     for row in rows:
         item = dict(row)
-        for key in ("attempted_today", "confirmed_today", "undated_today", "failed_today"):
+        for key in ("attempted_today", "confirmed_today", "undated_today", "excluded_today", "failed_today"):
             item[key] = int(item.get(key) or 0)
-        item["incomplete_today"] = max(0, item["attempted_today"] - item["confirmed_today"] - item["undated_today"] - item["failed_today"])
+        resolved = sum(item[key] for key in ("confirmed_today", "undated_today", "excluded_today", "failed_today"))
+        item["incomplete_today"] = max(0, item["attempted_today"] - resolved)
         item["daily_limit"] = DEFAULT_LIMIT
         for key in ("last_attempt_at", "last_confirmed_at"):
             value = item.get(key)
@@ -139,7 +143,7 @@ def parse_product(source: Any, row: dict, markup: str) -> BookRecord:
     elif source.code == "kadokawa":
         record = source._parse_detail(url, markup, media_hint=row["media_type"])
     elif source.code == "spp":
-        record, _ = source._parse_detail(url, markup, enforce_cutoff=False)
+        record, _ = source._parse_detail(url, markup, enforce_cutoff=False, report_exclusion=True)
     elif source.code == 'tohan':
         record = source._parse_detail(url, markup, media_hint=row['media_type'], strict_hint=False)
     else:
@@ -166,6 +170,7 @@ def candidates(code: str, limit: int, now: datetime) -> list[dict]:
                 "WHERE p.code = %s AND b.media_type IN ('manga', 'novel') "
                 "AND (b.release_status = 'scheduled' OR b.release_date BETWEEN %s AND %s) "
                 "AND (rc.next_check_at IS NULL OR rc.next_check_at <= %s) "
+                "AND COALESCE(rc.last_error, '') NOT LIKE %s "
                 "AND (b.release_checked_at IS NULL OR b.release_checked_at <= %s) "
                 "AND (REPLACE(b.source_url, 'http://', 'https://') LIKE %s "
                 "OR REPLACE(b.source_url, 'http://', 'https://') LIKE %s) "
@@ -175,7 +180,7 @@ def candidates(code: str, limit: int, now: datetime) -> list[dict]:
                 "(b.release_status = 'scheduled' AND b.release_date < %s) DESC, b.id "
                 "LIMIT %s",
                 (code, today - timedelta(days=30), today + timedelta(days=30), now,
-                 now - timedelta(days=1), *url_patterns(code), today, limit),
+                 DATE_EXCLUDED_PREFIX + "%", now - timedelta(days=1), *url_patterns(code), today, limit),
             )
             return cursor.fetchall()
 
@@ -219,10 +224,29 @@ def claim_attempt(code: str, book_id: int, now: datetime, limit: int) -> bool:
             )
             cursor.execute(
                 "UPDATE book_release_checks SET attempted_at = %s, next_check_at = %s, last_error = NULL "
-                "WHERE book_id = %s AND next_check_at <= %s",
-                (now, now + timedelta(days=1), book_id, now),
+                "WHERE book_id = %s AND next_check_at <= %s AND COALESCE(last_error, '') NOT LIKE %s",
+                (now, now + timedelta(days=1), book_id, now, DATE_EXCLUDED_PREFIX + "%"),
             )
             return cursor.rowcount == 1
+
+def _non_book_or_closed_reason(code: str, exc: Exception) -> str | None:
+    """End checks only on positive publisher evidence, never a bare 404."""
+    if code == "spp":
+        from .sources.spp import SPP_PRODUCT_CLOSED, SppNonBookProduct, is_closed_product_response
+        if is_closed_product_response(exc):
+            return SPP_PRODUCT_CLOSED
+        if isinstance(exc, SppNonBookProduct):
+            return str(exc)
+    elif code == "tongli":
+        from .sources.tongli import TongliNonBookProduct
+        if isinstance(exc, TongliNonBookProduct):
+            return str(exc)
+    elif code == "tohan":
+        from .sources.tohan_public import UnsupportedTohanProduct
+        if isinstance(exc, UnsupportedTohanProduct):
+            return str(exc)
+    return None
+
 
 def refresh_source(source: Any, limit: int = DEFAULT_LIMIT) -> dict:
     from .repository import upsert_book
@@ -252,6 +276,11 @@ def refresh_source(source: Any, limit: int = DEFAULT_LIMIT) -> dict:
             stats["unconfirmed"] += 1
             record_attempt(row["id"], now, now + timedelta(days=1), str(exc))
         except Exception as exc:
+            exclusion = _non_book_or_closed_reason(source.code, exc)
+            if exclusion:
+                record_attempt(row["id"], now, now + timedelta(days=1), DATE_EXCLUDED_PREFIX + exclusion)
+                stats["excluded"] = stats.get("excluded", 0) + 1
+                continue
             message = f"{row['source_key']}: {exc}"
             # Failed requests retain old metadata and retry no sooner than tomorrow.
             record_attempt(row["id"], now, now + timedelta(days=1), message)
