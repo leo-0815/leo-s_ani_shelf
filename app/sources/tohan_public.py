@@ -82,6 +82,68 @@ def require_public_product(markup: str) -> None:
         raise SourceLoginRequired(LOGIN_ERROR)
 
 
+class _ProductSpecs(HTMLParser):
+    """Read label/value rows inside the official product form only."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.active = self.complete = False
+        self.depth = 0
+        self.row_depth = 0
+        self.cell: str | None = None
+        self.ignored: str | None = None
+        self.parts: dict[str, list[str]] = {}
+        self.fields: dict[str, str] = {}
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if not self.active:
+            if not self.complete and tag == "form" and attrs.get("id") == "cart-form":
+                self.active = True
+            return
+        if tag in {"script", "style"}:
+            self.ignored = tag
+        if self.ignored or tag != "div":
+            return
+        self.depth += 1
+        classes = set((attrs.get("class") or "").split())
+        if not self.row_depth and "book-row" in classes:
+            self.row_depth = self.depth
+            self.parts = {"tit": [], "content": []}
+        elif self.row_depth and self.depth == self.row_depth + 1:
+            self.cell = next((key for key in self.parts if key in classes), None)
+
+    def handle_endtag(self, tag):
+        if self.ignored:
+            if tag == self.ignored:
+                self.ignored = None
+            return
+        if not self.active:
+            return
+        if tag == "form":
+            self.active, self.complete = False, True
+        elif tag == "div" and self.depth:
+            if self.row_depth and self.depth == self.row_depth + 1:
+                self.cell = None
+            if self.depth == self.row_depth:
+                label, value = (" ".join("".join(self.parts[key]).split()) for key in ("tit", "content"))
+                if label and value:
+                    self.fields.setdefault(label.rstrip("：:").strip(), value)
+                self.row_depth = 0
+            self.depth -= 1
+
+    def handle_data(self, data):
+        if self.active and self.cell and not self.ignored:
+            self.parts[self.cell].append(data)
+
+
+def product_specs(markup: str) -> dict[str, str]:
+    parser = _ProductSpecs()
+    parser.feed(markup)
+    parser.close()
+    return parser.fields if parser.complete else {}
+
+
 class ListingParser(HTMLParser):
     VOID = frozenset({'area','base','br','col','embed','hr','img','input','link','meta','param','source','track','wbr'})
 

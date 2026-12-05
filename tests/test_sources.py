@@ -9,6 +9,7 @@ from app.sources.kadokawa import KadokawaSource
 from app.sources.spp import SppSource
 from app.sources.tohan import TohanSource
 from app.sources.tongli import TongLiSource
+from tests.tohan_fixtures import product_form
 
 
 class SourceParserTests(unittest.TestCase):
@@ -21,11 +22,10 @@ class SourceParserTests(unittest.TestCase):
         </head><body>
           <nav><span>書名</span><span>作者</span><span>ISBN</span></nav>
           <h3>邂逅命定之人 1 首刷限定版</h3>
-          <p>作者</p><p>あなしん</p><p>譯者</p><p>高意婷</p>
-          <p>ISBN</p><p>4714453010566</p><p>出版日期</p><p>2026-03-26</p>
-          <p>定價</p><p>NT$230</p>
-        </body></html>
-        """
+        """ + product_form(
+            ("作者", "あなしん"), ("譯者", "高意婷"), ("ISBN", "4714453010566"),
+            ("出版日期", "2026-03-26"), ("定價", "NT$230"),
+        ) + "</body></html>"
         record = TohanSource()._parse_detail(
             "https://www.tohan.com.tw/product.php?act=view&cid=3&id=8481", markup
         )

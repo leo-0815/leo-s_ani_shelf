@@ -7,7 +7,7 @@ from urllib.parse import parse_qs, urljoin, urlparse
 
 from ..models import BookRecord, detect_edition, extract_volume, infer_series_title
 from .common import fetch_html, parse_page, polite_pause, unique
-from .tohan_public import (public_seeds, require_public_product, detail_media_type,
+from .tohan_public import (public_seeds, product_specs, require_public_product, detail_media_type,
                            UnsupportedTohanProduct, ExcludedTohanPure, SourceLoginRequired,
                            PURE_EXCLUSION, reject_pure_product)
 
@@ -152,19 +152,15 @@ class TohanSource:
         if not title or title in {"書名", "台灣東販"}:
             title_match = re.search(r"(?:^|\n)([^\n]{2,200})(?:\n+作者\n)", page.text)
             title = title_match.group(1).strip() if title_match else ""
-        # The global search bar also contains the labels 書名/作者/ISBN. Restrict
-        # field extraction to the final standalone 作者 label in the product detail.
-        detail_start = page.text.rfind("\n作者\n")
-        detail_text = page.text[detail_start + 1 :] if detail_start >= 0 else page.text
-        detail_flat = " ".join(detail_text.split())
-        author = self._field(detail_flat, r"^作者\s+(.+?)\s+(?:譯者|ISBN)")
-        isbn = self._field(detail_flat, r"ISBN\s+([0-9Xx-]{8,20})")
-        release_text = self._field(detail_flat, r"出版日期\s+(\d{4}-\d{2}-\d{2})")
-        price_text = self._field(detail_flat, r"定價\s+NT\$\s*([0-9,]+)")
+        specs = product_specs(markup)
+        author = specs.get("作者")
+        isbn = self._field(specs.get("ISBN", ""), r"^([0-9Xx-]{8,20})$")
+        release_text = self._field(specs.get("出版日期", ""), r"^(\d{4}-\d{2}-\d{2})$")
+        price_text = self._field(specs.get("定價", ""), r"^NT\$\s*([0-9,]+)$")
         source_id = parse_qs(urlparse(url).query).get("id", [""])[0]
         if not title or not source_id:
             raise ValueError("商品頁缺少標題或來源 ID")
-        if detail_start < 0 or not (isbn or author):
+        if not (isbn or author):
             raise ValueError("東販商品頁缺少單本商品欄位，保留清單資料")
         release = date.fromisoformat(release_text) if release_text else None
         media_type = detail_media_type(markup, media_hint, strict_hint=strict_hint)

@@ -1,5 +1,6 @@
 import unittest
 from dataclasses import replace
+from datetime import date
 from unittest.mock import patch, MagicMock
 from app.sources.tohan import TohanSource
 from app.sources.tohan_public import public_seeds, detail_media_type, UnsupportedTohanProduct, ListingRecord
@@ -7,6 +8,7 @@ from app.repository import _crawler_write_data, _tohan_listing_record
 from app.models import BookRecord, book_content_hash
 from app.tohan_scope_audit import inspect
 from tests.test_tohan_recovery import CARD, LIST, URL, GATE
+from tests.tohan_fixtures import product_form
 from app import recent_recheck
 
 
@@ -100,7 +102,8 @@ class TohanScopeTests(unittest.TestCase):
         source=TohanSource()
         source.pure_index_url = None
         source.category_urls=((None,LIST),('manga','https://www.tohan.com.tw/product.php?cid=3'))
-        fetch.side_effect=[CARD+'<a href="/product.php?act=view&id=8752">一般書</a>',CARD,title()+'<p>作者</p><p>作者一</p><p>ISBN</p><p>9781234567890</p>']
+        fetch.side_effect=[CARD+'<a href="/product.php?act=view&id=8752">一般書</a>', CARD,
+                           title() + product_form(("作者", "作者一"), ("ISBN", "9781234567890"))]
         rows=source.collect()
         self.assertEqual(len(rows),1)
         self.assertEqual(rows[0].media_type,'manga')
@@ -118,7 +121,9 @@ class TohanScopeTests(unittest.TestCase):
         self.assertIsInstance(rows[0],ListingRecord)
         fetch.assert_called_once()
 
-    @patch('app.recent_recheck.fetch_html',return_value=title(parent='書籍')+'<p>作者</p><p>作者一</p><p>ISBN</p><p>9781234567890</p>')
+    @patch('app.recent_recheck.fetch_html', return_value=title(parent='書籍') + product_form(
+        ("作者", "作者一"), ("ISBN", "9781234567890"),
+    ))
     @patch('app.recent_recheck.polite_pause')
     def test_out_of_scope_retry_finishes_ignored_not_eternal_parse_failure(self, pause, fetch):
         row={'source_url':URL,'media_hint':None}
@@ -134,6 +139,34 @@ class TohanScopeTests(unittest.TestCase):
     def test_html_error_title_cannot_be_saved_as_a_book_with_a_listing_hint(self):
         with self.assertRaisesRegex(ValueError,'缺少單本商品欄位'):
             TohanSource()._parse_detail(URL,'<title>暫時無法提供服務</title><nav>作者 ISBN</nav>',media_hint='manga')
+
+    def test_recheck_uses_spec_rows_not_last_author_in_biography(self):
+        url = "https://www.tohan.com.tw/product.php?act=view&id=8220"
+        markup = (
+            title("奇世界大縱走2：救援者尤里的迷界手帳", child="翻譯輕小說")
+            + "<nav><div>作者</div><div>ISBN</div></nav>"
+            + product_form(("作者", "紺野千昭 / 大熊まい"), ("譯者", "K.K."), ("ISBN", "9786263799851"),
+                           ("出版日期", "2025-06-26"), ("定價", "NT$360"))
+            + "<section><h3>作者介紹</h3><p>作者</p><p>紺野千昭</p></section>"
+        )
+        with patch.object(recent_recheck, "fetch_html", return_value=markup), \
+             patch.object(recent_recheck, "polite_pause"):
+            record = recent_recheck.fetch_product(TohanSource(), {"source_url": url, "media_hint": "novel"})
+        self.assertEqual((record.source_key, record.media_type, record.author),
+                         ("8220", "novel", "紺野千昭 / 大熊まい"))
+        self.assertEqual((record.isbn, record.release_date, record.list_price),
+                         ("9786263799851", date(2025, 6, 26), 360))
+
+    def test_missing_spec_fields_are_not_invented_from_another_form_or_biography(self):
+        other_form = product_form(("作者", "別本書作者"), ("ISBN", "9781234567890"))
+        markup = (
+            title(child="翻譯輕小說")
+            + other_form.replace('id="cart-form"', 'id="recommendations"')
+            + product_form(("定價", "NT$360"))
+            + "<section><h3>作者介紹</h3><p>作者</p><p>別本書作者</p><p>ISBN</p><p>9781234567890</p></section>"
+        )
+        with self.assertRaisesRegex(ValueError, "缺少單本商品欄位"):
+            TohanSource()._parse_detail(URL, markup)
 
     def test_historical_pagination_stays_on_same_official_category(self):
         markup='<a href="?act=list&cid=17&page=2">2</a><a href="?act=list&cid=22&page=2">other</a><a href="https://evil.test/product.php?cid=17&page=3">3</a>'

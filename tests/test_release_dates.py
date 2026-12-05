@@ -15,6 +15,7 @@ from app.sources.spp import SppSource
 from app.sources.chingwin import ChingWinSource
 from app.sources.tongli import TongLiSource
 from app.sources.tohan import TohanSource
+from tests.tohan_fixtures import product_form
 
 class Cursor:
     def __init__(self, db): self.cur = db.cursor()
@@ -268,7 +269,9 @@ class ReleaseParserTests(unittest.TestCase):
         markup = '<h2>小說書籍資料</h2><h3>測試小說</h3><p>原文書名：</p><p>Test</p><p>出版日期：2030/10/12</p><h2>內容簡介</h2>'
         self.assertEqual(parse_product(TongLiSource(), row, markup).release_date, date(2030,10,12))
         row = self.row("tohan", "12", "https://www.tohan.com.tw/product.php?act=view&id=12")
-        markup = '<title>測試小說</title><p>作者</p><p>某作者</p><p>ISBN</p><p>9781234567890</p><p>出版日期</p><p>2030-10-12</p>'
+        markup = '<title>測試小說</title>' + product_form(
+            ("作者", "某作者"), ("ISBN", "9781234567890"), ("出版日期", "2030-10-12"),
+        )
         self.assertEqual(parse_product(TohanSource(), row, markup).release_date, date(2030,10,12))
     def test_kadokawa_whitespace_fallback_requires_one_explicit_date(self):
         row = self.row("kadokawa", "one", "https://www.kadokawa.com.tw/products/one")
