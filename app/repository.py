@@ -1281,12 +1281,15 @@ def get_series(
 def set_series_follow(user_id: int, publisher_code: str, series_title: str,
                       media_type: str, following: bool, scope: str = "future",
                       series_key_value: str | None = None) -> int:
-    from .series_follow import set_follow
+    from .series_follow import set_follow, validate_scope
+    validate_scope(scope)
+    if media_type not in {"novel", "manga", "unknown", "mixed"}:
+        raise ValueError("請指定漫畫或輕小說類型")
     supplied_key = _normalize_supplied_series_key(series_key_value)
     normalized = supplied_key or series_key(series_title, publisher_code)
     if not normalized:
         raise ValueError("系列名稱不可為空")
-    display_title = canonical_series_title(series_title, publisher_code) or normalized
+    display_title = canonical_series_title(series_title, publisher_code)
     with transaction() as connection:
         publisher_id = get_publisher_id(connection, publisher_code)
         with connection.cursor() as cursor:
@@ -1300,6 +1303,18 @@ def set_series_follow(user_id: int, publisher_code: str, series_title: str,
                 alias_rows = cursor.fetchall()
                 if len(alias_rows) == 1:
                     normalized = str(alias_rows[0]["canonical_key"])
+            if following:
+                cursor.execute(
+                    "SELECT series_title FROM books WHERE publisher_id = %s "
+                    "AND series_key = %s AND media_type = %s LIMIT 1",
+                    (publisher_id, normalized, media_type),
+                )
+                matched = cursor.fetchone()
+                if not matched:
+                    raise KeyError("找不到對應的系列書目")
+                display_title = display_title or str(matched.get("series_title") or "") or normalized
+            else:
+                display_title = display_title or normalized
             return set_follow(cursor, user_id, publisher_id, normalized, media_type,
                               display_title, following, scope, cloud=True)
 

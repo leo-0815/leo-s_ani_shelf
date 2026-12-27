@@ -421,3 +421,99 @@ class FollowedSeriesListTests(unittest.TestCase):
 
         self.assertEqual(list_series({"followed": "1"}, 42)["total"], 0)
         self.assertEqual(home_snapshot(42, today=date(2026, 10, 10))["counts"]["followed_series"], 0)
+
+    def test_follow_verifies_existing_books_supports_scope_change_and_stops_orphan(self):
+        self.add_book(30, publisher_id=1, series_title="既有作品", series_key="existing", media_type="manga", volume="1", status="scheduled")
+        self.add_book(31, publisher_id=1, series_title="既有作品", series_key="existing", media_type="manga", volume="2", status="available")
+        self.add_book(32, publisher_id=1, series_title="Old Alias Title", series_key="alias_stable", media_type="manga", volume="1", status="scheduled")
+        self.db.execute("INSERT INTO series_aliases VALUES(1, 'oldkey', 'alias_stable', 'Alias Display', 1)")
+        # Orphaned follow rows with no matching books left in catalog.
+        self.db.execute("INSERT INTO followed_series VALUES(42, 1, 'orphan_key', 'novel', '舊孤立系列', 'future')")
+        self.db.execute("INSERT INTO followed_series VALUES(99, 1, 'orphan_key', 'novel', '舊孤立系列', 'future')")
+        self.db.execute("INSERT INTO collection_items VALUES(42, 31)")
+
+        def post_follow(body, user_id=42):
+            h = object.__new__(Handler)
+            h.headers = {"X-CSRF-Token": "csrf"}
+            h.responses = []
+            h._json = lambda payload, status=200, cookies=None: h.responses.append((payload, int(status)))
+            h._guard_request = lambda parsed, method, user=None: True
+            h._require_user = lambda: {"id": user_id, "role": "user", "csrf_token": "csrf", "general_audience": True}
+            h._require_csrf = lambda user: True
+            h.path = "/api/series/follow"
+            h._body = lambda: body
+            h.do_POST()
+            return h.responses[-1]
+
+        # 1. Media mismatch (novel when only manga exists) -> rejected with 400, no follow or wishlist written.
+        payload, status = post_follow({
+            "publisher": "kadokawa", "series_title": "既有作品", "series_key": "existing",
+            "media_type": "novel", "following": True, "scope": "future",
+        })
+        self.assertEqual(status, 400)
+        self.assertIn("找不到", payload["error"])
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM followed_series WHERE user_id=42 AND normalized_series='existing'").fetchone()[0], 0)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM wishlist_items WHERE user_id=42").fetchone()[0], 0)
+
+        # 2. Unknown series_key and unknown legacy title -> rejected with 400.
+        payload, status = post_follow({
+            "publisher": "kadokawa", "series_title": "不存在", "series_key": "unknown_key",
+            "media_type": "manga", "following": True, "scope": "all",
+        })
+        self.assertEqual(status, 400)
+        self.assertIn("找不到", payload["error"])
+        payload, status = post_follow({
+            "publisher": "kadokawa", "series_title": "不存在系列",
+            "media_type": "manga", "following": True, "scope": "future",
+        })
+        self.assertEqual(status, 400)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM followed_series WHERE user_id=42 AND normalized_series IN ('unknown_key', '不存在系列')").fetchone()[0], 0)
+
+        # 3. Valid follow with stable series_key succeeds and updates scope from future -> all.
+        self.assertEqual(post_follow({
+            "publisher": "kadokawa", "series_title": "既有作品", "series_key": "existing",
+            "media_type": "manga", "following": True, "scope": "future",
+        }), ({"ok": True}, 200))
+        self.assertEqual(
+            self.db.execute("SELECT follow_scope FROM followed_series WHERE user_id=42 AND normalized_series='existing' AND media_type='manga'").fetchone()[0],
+            "future",
+        )
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM wishlist_items WHERE user_id=42 AND book_id=30").fetchone()[0], 1)
+
+        self.assertEqual(post_follow({
+            "publisher": "kadokawa", "series_title": "既有作品", "series_key": "existing",
+            "media_type": "manga", "following": True, "scope": "all",
+        }), ({"ok": True}, 200))
+        self.assertEqual(
+            self.db.execute("SELECT follow_scope FROM followed_series WHERE user_id=42 AND normalized_series='existing' AND media_type='manga'").fetchone()[0],
+            "all",
+        )
+        # Already-owned book 31 stays skipped by set_follow; book 30 remains in wishlist.
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM wishlist_items WHERE user_id=42 AND book_id=31").fetchone()[0], 0)
+
+        # 4. Legacy client without series_key still resolves unique approved alias on follow, and rejects wrong media.
+        self.assertEqual(post_follow({
+            "publisher": "kadokawa", "series_title": "Alias Display",
+            "media_type": "manga", "following": True, "scope": "future",
+        }), ({"ok": True}, 200))
+        self.assertEqual(
+            self.db.execute("SELECT COUNT(*) FROM followed_series WHERE user_id=42 AND normalized_series='alias_stable' AND media_type='manga'").fetchone()[0],
+            1,
+        )
+        _, alias_bad_media_status = post_follow({
+            "publisher": "kadokawa", "series_title": "Alias Display",
+            "media_type": "novel", "following": True, "scope": "future",
+        })
+        self.assertEqual(alias_bad_media_status, 400)
+
+        # 5. Stopping an orphaned follow succeeds without requiring books to exist,
+        # and does not touch user 99, other follows, wishlist, or collection.
+        self.assertEqual(post_follow({
+            "publisher": "kadokawa", "series_title": "舊孤立系列", "series_key": "orphan_key",
+            "media_type": "novel", "following": False,
+        }), ({"ok": True}, 200))
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM followed_series WHERE user_id=42 AND normalized_series='orphan_key'").fetchone()[0], 0)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM followed_series WHERE user_id=99 AND normalized_series='orphan_key'").fetchone()[0], 1)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM followed_series WHERE user_id=42 AND normalized_series='existing'").fetchone()[0], 1)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM wishlist_items WHERE user_id=42 AND book_id=30").fetchone()[0], 1)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM collection_items WHERE user_id=42 AND book_id=31").fetchone()[0], 1)
