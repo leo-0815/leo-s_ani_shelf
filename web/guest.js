@@ -294,11 +294,25 @@ window.AniShelfGuest = (() => {
     return rows;
   }
   async function follow(payload,transport) {
-    const data=await read(), params=new URLSearchParams({publisher:payload.publisher,title:payload.series_title,media_type:payload.media_type});
+    const data=await read();
+    if (payload.series_key != null && typeof payload.series_key !== "string") throw new Error("無效的系列識別");
+    const requestedKey=typeof payload.series_key === "string" ? payload.series_key.trim() : "";
+    if (requestedKey.length > 190) throw new Error("無效的系列識別");
     let series;
-    const existing = data.follows.find(row=>row.publisher===payload.publisher && row.media_type===payload.media_type && (row.series_title===payload.series_title || (payload.series_key && row.series_key===payload.series_key)));
-    if (payload.following!==false || !existing) series=await publicRead("/api/series/detail?"+params,transport,data);
-    else series={publisher_code:existing.publisher,...existing};
+    if (requestedKey) {
+      const existing = data.follows.find(row=>row.publisher===payload.publisher && row.media_type===payload.media_type && row.series_key===requestedKey);
+      if (payload.following===false) {
+        series=existing ? {publisher_code:existing.publisher,...existing} : {publisher_code:payload.publisher,series_key:requestedKey,series_title:payload.series_title||"",media_type:payload.media_type};
+      } else {
+        const params=new URLSearchParams({publisher:payload.publisher,title:payload.series_title||"",media_type:payload.media_type,series_key:requestedKey});
+        series=await publicRead("/api/series/detail?"+params,transport,data);
+      }
+    } else {
+      const params=new URLSearchParams({publisher:payload.publisher,title:payload.series_title||"",media_type:payload.media_type});
+      const existing = data.follows.find(row=>row.publisher===payload.publisher && row.media_type===payload.media_type && row.series_title===payload.series_title);
+      if (payload.following!==false || !existing) series=await publicRead("/api/series/detail?"+params,transport,data);
+      else series={publisher_code:existing.publisher,...existing};
+    }
     const scope=payload.scope || "future";
     if (!["future","all"].includes(scope)) throw new Error("追蹤範圍錯誤");
     await mutate(latest=>{

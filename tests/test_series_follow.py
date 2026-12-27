@@ -145,7 +145,7 @@ class FollowedSeriesListTests(unittest.TestCase):
                 release_status TEXT, content_rating TEXT, bl_category TEXT
             );
             CREATE TABLE series_aliases(
-                publisher_id INTEGER, canonical_key TEXT, canonical_title TEXT, approved BOOLEAN
+                publisher_id INTEGER, alias_key TEXT, canonical_key TEXT, canonical_title TEXT, approved BOOLEAN
             );
             CREATE TABLE followed_series(
                 user_id INTEGER, publisher_id INTEGER, normalized_series TEXT,
@@ -337,3 +337,87 @@ class FollowedSeriesListTests(unittest.TestCase):
                                    {"id": 42, "general_audience": True})
         self.assertEqual(mock_list.call_args.args[1], 42)
         self.assertEqual(mock_list.call_args.args[0].get("followed"), "1")
+
+    def test_route_stop_follow_with_approved_alias_and_same_display_title(self):
+        # Approved alias: stored series_key='stable', display title='New display title'
+        # whose recomputed series_key('New display title') != 'stable'.
+        # Also include another followed series 'other_key' with the exact same display title,
+        # another account (user 99) following 'stable', and wishlist/collection rows to preserve.
+        self.add_book(10, publisher_id=1, series_title="Old Title", series_key="stable", media_type="manga")
+        self.add_book(11, publisher_id=1, series_title="New display title", series_key="other_key", media_type="manga")
+        self.db.execute(
+            "INSERT INTO series_aliases VALUES(1, 'oldalias', 'stable', 'New display title', 1)"
+        )
+        self.db.execute("INSERT INTO followed_series VALUES(42, 1, 'stable', 'manga', 'Old Title', 'future')")
+        self.db.execute("INSERT INTO followed_series VALUES(42, 1, 'other_key', 'manga', 'New display title', 'all')")
+        self.db.execute("INSERT INTO followed_series VALUES(99, 1, 'stable', 'manga', 'Old Title', 'future')")
+        self.db.execute("INSERT INTO wishlist_items VALUES(42, 10, 'preordered', 0)")
+        self.db.execute("INSERT INTO collection_items VALUES(42, 10)")
+
+        def make_handler(user_id=42):
+            h = object.__new__(Handler)
+            h.headers = {"X-CSRF-Token": "csrf"}
+            h.responses = []
+            h._json = lambda payload, status=200, cookies=None: h.responses.append((payload, int(status)))
+            h._guard_request = lambda parsed, method, user=None: True
+            h._require_user = lambda: {"id": user_id, "role": "user", "csrf_token": "csrf", "general_audience": True}
+            h._require_csrf = lambda user: True
+            return h
+
+        # Before stop: GET /api/series?followed=1 shows both series, with 'New display title' + 'stable'.
+        get_before = make_handler(42)
+        get_before._authenticated_get(urlparse("/api/series?followed=1&limit=60&offset=0"), {"id": 42, "general_audience": True})
+        before_series = get_before.responses[-1][0]
+        self.assertEqual(before_series["total"], 2)
+        by_key = {row["series_key"]: row for row in before_series["items"]}
+        self.assertEqual(by_key["stable"]["series_title"], "New display title")
+        self.assertEqual(by_key["other_key"]["series_title"], "New display title")
+
+        home_before = make_handler(42)
+        home_before._authenticated_get(urlparse("/api/home"), {"id": 42, "general_audience": True})
+        self.assertEqual(home_before.responses[-1][0]["counts"]["followed_series"], 2)
+
+        # POST /api/series/follow with series_key='stable' stops ONLY 'stable' for user 42.
+        post_stop = make_handler(42)
+        post_stop.path = "/api/series/follow"
+        post_stop._body = lambda: {
+            "publisher": "kadokawa",
+            "series_title": "New display title",
+            "series_key": "stable",
+            "media_type": "manga",
+            "following": False,
+        }
+        post_stop.do_POST()
+        self.assertEqual(post_stop.responses[-1], ({"ok": True}, 200))
+
+        # After stop: list_series and home count both update; 'other_key', user 99, wishlist, collection remain.
+        get_after = make_handler(42)
+        get_after._authenticated_get(urlparse("/api/series?followed=1&limit=60&offset=0"), {"id": 42, "general_audience": True})
+        after_series = get_after.responses[-1][0]
+        self.assertEqual(after_series["total"], 1)
+        self.assertEqual([row["series_key"] for row in after_series["items"]], ["other_key"])
+
+        home_after = make_handler(42)
+        home_after._authenticated_get(urlparse("/api/home"), {"id": 42, "general_audience": True})
+        self.assertEqual(home_after.responses[-1][0]["counts"]["followed_series"], 1)
+
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM followed_series WHERE user_id=99 AND normalized_series='stable'").fetchone()[0], 1)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM wishlist_items WHERE user_id=42 AND book_id=10").fetchone()[0], 1)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM collection_items WHERE user_id=42 AND book_id=10").fetchone()[0], 1)
+
+    def test_legacy_stop_follow_without_series_key_resolves_unique_alias_and_normal_series(self):
+        self.add_book(20, publisher_id=1, series_title="Old Title", series_key="stable", media_type="novel")
+        self.add_book(21, publisher_id=2, series_title="一般系列", series_key="一般系列", media_type="manga")
+        self.db.execute(
+            "INSERT INTO series_aliases VALUES(1, 'oldalias', 'stable', 'New display title', 1)"
+        )
+        self.db.execute("INSERT INTO followed_series VALUES(42, 1, 'stable', 'novel', 'Old Title', 'future')")
+        self.db.execute("INSERT INTO followed_series VALUES(42, 2, '一般系列', 'manga', '一般系列', 'future')")
+
+        # Legacy client omits series_key: resolves unique approved alias by canonical_title.
+        set_series_follow(42, "kadokawa", "New display title", "novel", False)
+        # Legacy client omits series_key on normal series: stops cleanly.
+        set_series_follow(42, "tongli", "一般系列", "manga", False)
+
+        self.assertEqual(list_series({"followed": "1"}, 42)["total"], 0)
+        self.assertEqual(home_snapshot(42, today=date(2026, 10, 10))["counts"]["followed_series"], 0)

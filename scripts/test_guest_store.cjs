@@ -176,9 +176,9 @@ const write=(p,payload)=>guest.api(p,{method:'POST',body:JSON.stringify(payload)
     const u=new URL(url,'https://test.invalid');
     if(u.pathname==='/api/guest/series/detail') {
       const mode=u.searchParams.get('content_mode') || 'general';
-      const pub=u.searchParams.get('publisher'), title=u.searchParams.get('title'), media=u.searchParams.get('media_type');
-      const items=multiCatalog.filter(b=>b.publisher_code===pub && b.series_title===title && b.media_type===media && visibleForMode(b,mode));
-      return {items:copy(items),publisher_code:pub,series_title:title,series_key:items[0].series_key,media_type:media,has_more:false};
+      const pub=u.searchParams.get('publisher'), title=u.searchParams.get('title'), media=u.searchParams.get('media_type'), key=u.searchParams.get('series_key');
+      const items=multiCatalog.filter(b=>b.publisher_code===pub && b.media_type===media && (key ? b.series_key===key : b.series_title===title) && visibleForMode(b,mode));
+      return {items:copy(items),publisher_code:pub,series_title:title || items[0].series_title,series_key:items[0].series_key,media_type:media,has_more:false};
     }
     if(u.pathname==='/api/guest/resolve') {
       const body=JSON.parse(options.body);
@@ -248,6 +248,20 @@ const write=(p,payload)=>guest.api(p,{method:'POST',body:JSON.stringify(payload)
   const afterData=await guest.read();
   assert.equal(afterData.collection[101].notes,'KEEP_GUEST');
   assert.ok(afterData.wishlist[101]);
+  // Same publisher + same media + same display title, distinct series_key (alpha vs beta):
+  // stopping beta with series_key MUST remove only beta and keep alpha intact.
+  multiCatalog.push(
+    {id:107,title:'重名顯示 1',series_title:'重名顯示',series_key:'alpha',volume_label:'1',publisher_code:'pubA',publisher_name:'甲社',media_type:'manga',release_status:'scheduled',release_date:'2026-10-22',release_precision:'day',content_rating:'general',bl_category:'',author:'作者F',cover_url:null},
+    {id:108,title:'重名顯示 1',series_title:'重名顯示',series_key:'beta',volume_label:'1',publisher_code:'pubA',publisher_name:'甲社',media_type:'manga',release_status:'scheduled',release_date:'2026-10-21',release_precision:'day',content_rating:'general',bl_category:'',author:'作者G',cover_url:null},
+  );
+  await guest.api('/api/series/follow',{method:'POST',body:JSON.stringify({publisher:'pubA',series_title:'重名顯示',series_key:'alpha',media_type:'manga',scope:'future',following:true})},multiTransport);
+  await guest.api('/api/series/follow',{method:'POST',body:JSON.stringify({publisher:'pubA',series_title:'重名顯示',series_key:'beta',media_type:'manga',scope:'all',following:true})},multiTransport);
+  await guest.api('/api/series/follow',{method:'POST',body:JSON.stringify({publisher:'pubA',series_title:'重名顯示',series_key:'beta',media_type:'manga',following:false})},multiTransport);
+  const remainingSameDisplay=(await guest.read()).follows.filter(f=>f.series_title==='重名顯示');
+  assert.deepEqual(remainingSameDisplay.map(f=>f.series_key),['alpha'],'stopping beta must remove only beta and keep alpha');
+  // Stopping an unfollowed key with the same display title must NOT fall back to deleting alpha.
+  await guest.api('/api/series/follow',{method:'POST',body:JSON.stringify({publisher:'pubA',series_title:'重名顯示',series_key:'gamma',media_type:'manga',following:false})},multiTransport);
+  assert.deepEqual((await guest.read()).follows.filter(f=>f.series_title==='重名顯示').map(f=>f.series_key),['alpha'],'unknown series_key must not fall back to same-title alpha');
   // Every guest request stays strictly on /api/guest/* public endpoints.
   for(const [url] of followedCalls) {
     assert.ok(url.startsWith('/api/guest/'),'guest followed shelf must never call account endpoints: '+url);

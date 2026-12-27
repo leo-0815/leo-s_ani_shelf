@@ -124,7 +124,10 @@ def public_get(path: str, query: dict[str, str]):
             # Reuse paged book queries instead of returning an unbounded series.
             from .series import series_key, canonical_series_title
             publisher, title, media = query.get("publisher", ""), query.get("title", ""), query.get("media_type", "")
-            key = series_key(title, publisher)
+            supplied_key = query.get("series_key", "").strip()
+            if len(supplied_key) > 190:
+                raise RequestError("無效的系列識別")
+            key = supplied_key or series_key(title, publisher)
             with transaction() as connection, connection.cursor() as cursor:
                 where = "p.code=%s AND b.series_key=%s AND b.media_type=%s AND " + visible_book_sql()
                 params = [publisher, key, media]
@@ -135,7 +138,7 @@ def public_get(path: str, query: dict[str, str]):
             if not total:
                 raise RequestError("找不到系列", 404)
             offset = int(query.get("offset", 0))
-            return {"publisher_code": publisher, "publisher_name": items[0]["publisher_name"] if items else "", "series_title": canonical_series_title(title, publisher), "series_key": key, "media_type": media, "items": items, "missing_volumes": [], "total": total, "has_more": offset + len(items) < total, "next_offset": offset + len(items)}
+            return {"publisher_code": publisher, "publisher_name": items[0]["publisher_name"] if items else "", "series_title": canonical_series_title(title, publisher) or (items[0]["series_title"] if items else ""), "series_key": key, "media_type": media, "items": items, "missing_volumes": [], "total": total, "has_more": offset + len(items) < total, "next_offset": offset + len(items)}
         if path == "publishers":
             return {"items": [{key: row[key] for key in ("code", "name", "enabled", "book_count") if key in row} for row in repo.list_publishers()]}
         if path == "stats":

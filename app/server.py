@@ -312,6 +312,7 @@ class Handler(BaseHTTPRequestHandler):
                 query.get("publisher", ""),
                 query.get("title", ""),
                 query.get("media_type", ""),
+                series_key_value=query.get("series_key"),
             )
             self._json(series or {"error": "Series not found"}, HTTPStatus.OK if series else HTTPStatus.NOT_FOUND)
         elif parsed.path == "/api/quality":
@@ -554,13 +555,17 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self._json({"job_id": job_id, "status": "queued"}, HTTPStatus.ACCEPTED)
             elif parsed.path == "/api/series/follow":
+                raw_series_key = payload.get("series_key")
+                if raw_series_key is not None and not isinstance(raw_series_key, str):
+                    raise ValueError("無效的系列識別")
                 set_series_follow(
                     user_id,
-                    str(payload.get("publisher", "")),
-                    str(payload.get("series_title", "")),
-                    str(payload.get("media_type", "unknown")),
+                    str(payload.get("publisher") or ""),
+                    str(payload.get("series_title") or ""),
+                    str(payload.get("media_type") or "unknown"),
                     bool(payload.get("following", True)),
-                    str(payload.get("scope", "future")),
+                    str(payload.get("scope") or "future"),
+                    series_key_value=raw_series_key,
                 )
                 self._json({"ok": True})
             elif parsed.path == "/api/recommendations/dismiss":

@@ -656,7 +656,7 @@ async function openDetail(bookId, mode = state.view === "collection" ? "collecti
     $("#removeWishlist")?.addEventListener("click", removeWishlist);
     $("#openBookSeries").addEventListener("click", () => {
       $("#detailDialog").close();
-      openSeriesByValues(book.publisher_code, book.series_title, book.media_type);
+      openSeriesByValues(book.publisher_code, book.series_title, book.media_type, book.series_key || "");
     });
     $$("[data-related-book]").forEach(card => card.addEventListener("click", event => {
       if (!event.target.closest("[data-related-want]")) openDetail(Number(card.dataset.relatedBook));
@@ -848,14 +848,15 @@ async function toggleSeriesFollow(index) {
 
 function openSeries(index) {
   const series = state.series[index];
-  openSeriesByValues(series.publisher_code, series.series_title, series.media_type);
+  openSeriesByValues(series.publisher_code, series.series_title, series.media_type, series.series_key || "");
 }
 
-async function openSeriesByValues(publisher, title, mediaType) {
+async function openSeriesByValues(publisher, title, mediaType, seriesKey = "") {
   const mode = state.contentMode;
-  if (!title) return;
+  if (!title && !seriesKey) return;
   try {
-    const params = new URLSearchParams({publisher, title, media_type: mediaType || ""});
+    const params = new URLSearchParams({publisher, title: title || "", media_type: mediaType || ""});
+    if (seriesKey) params.set("series_key", seriesKey);
     const series = await api(`/api/series/detail?${params}`);
     if (mode !== state.contentMode) return;
     state.currentSeries = series;

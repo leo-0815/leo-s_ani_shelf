@@ -1212,13 +1212,25 @@ def list_series(
     return {"items": items, "total": total, "limit": limit, "offset": offset}
 
 
+def _normalize_supplied_series_key(series_key_value: str | None) -> str:
+    if series_key_value is None:
+        return ""
+    if not isinstance(series_key_value, str):
+        raise ValueError("無效的系列識別")
+    cleaned = series_key_value.strip()
+    if len(cleaned) > 190:
+        raise ValueError("無效的系列識別")
+    return cleaned
+
+
 def get_series(
     user_id: int,
     publisher_code: str,
     series_title: str,
     media_type: str = "",
+    series_key_value: str | None = None,
 ) -> dict[str, Any] | None:
-    requested_key = series_key(series_title, publisher_code)
+    requested_key = _normalize_supplied_series_key(series_key_value) or series_key(series_title, publisher_code)
     with transaction() as connection:
         with connection.cursor() as cursor:
             cursor.execute(
@@ -1257,7 +1269,7 @@ def get_series(
     return {
         "publisher_code": publisher_code,
         "publisher_name": exact[0]["publisher_name"],
-        "series_title": canonical_series_title(series_title, publisher_code),
+        "series_title": canonical_series_title(series_title, publisher_code) or exact[0]["series_title"] or "",
         "series_key": requested_key,
         "media_type": exact[0]["media_type"],
         "numeric_volumes": numeric_volumes,
@@ -1267,16 +1279,29 @@ def get_series(
 
 
 def set_series_follow(user_id: int, publisher_code: str, series_title: str,
-                      media_type: str, following: bool, scope: str = "future") -> int:
+                      media_type: str, following: bool, scope: str = "future",
+                      series_key_value: str | None = None) -> int:
     from .series_follow import set_follow
-    normalized = series_key(series_title, publisher_code)
+    supplied_key = _normalize_supplied_series_key(series_key_value)
+    normalized = supplied_key or series_key(series_title, publisher_code)
     if not normalized:
         raise ValueError("系列名稱不可為空")
+    display_title = canonical_series_title(series_title, publisher_code) or normalized
     with transaction() as connection:
         publisher_id = get_publisher_id(connection, publisher_code)
         with connection.cursor() as cursor:
-            return set_follow(cursor,user_id,publisher_id,normalized,media_type,
-                              canonical_series_title(series_title,publisher_code),following,scope,cloud=True)
+            if not supplied_key:
+                cursor.execute(
+                    "SELECT DISTINCT canonical_key FROM series_aliases "
+                    "WHERE publisher_id = %s AND approved = TRUE "
+                    "AND (alias_key = %s OR canonical_title = %s) LIMIT 2",
+                    (publisher_id, normalized, series_title.strip()),
+                )
+                alias_rows = cursor.fetchall()
+                if len(alias_rows) == 1:
+                    normalized = str(alias_rows[0]["canonical_key"])
+            return set_follow(cursor, user_id, publisher_id, normalized, media_type,
+                              display_title, following, scope, cloud=True)
 
 
 def quality_report(limit: int = 50) -> dict[str, Any]:
