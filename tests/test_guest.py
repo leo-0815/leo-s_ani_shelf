@@ -48,6 +48,19 @@ class GuestIdentityTests(unittest.TestCase):
         self.assertEqual(data['items'], [{'id': 3, 'title': 'public'}])
         self.assertEqual(books.call_args.args, ({'q': 'public'}, None, 100, 0))
 
+    @patch('app.guest.repo.list_series')
+    def test_public_series_strips_followed_filter_and_private_follow_fields(self, series):
+        series.return_value = {'items': [{'publisher_code': 'test', 'publisher_name': '測試',
+            'series_title': '公開系列', 'series_key': 'pub', 'media_type': 'manga',
+            'book_count': 2, 'volume_count': 2, 'first_date': None, 'last_date': None,
+            'scheduled_count': 1, 'cover_url': None, 'is_following': 1, 'follow_scope': 'all',
+            'owned_count': 2}], 'total': 1}
+        data = guest.public_get('series', {'followed': '1', 'user_id': '99', 'q': '公開'})
+        self.assertEqual(series.call_args.args, ({'q': '公開'}, None, 60, 0))
+        self.assertNotIn('is_following', data['items'][0])
+        self.assertNotIn('follow_scope', data['items'][0])
+        self.assertNotIn('owned_count', data['items'][0])
+
     def test_resolve_and_batch_reject_unbounded_input_before_db(self):
         for raw in ({'series': []}, {'series': [{}]*21}, {'series': [{}]}, {'series': [], 'after': True}):
             with self.assertRaises(RequestError): guest.resolve_series(raw)
@@ -114,9 +127,11 @@ class GuestHTTPTests(unittest.TestCase):
         self.public.assert_not_called();self.auth.assert_not_called()
 
     def test_no_guest_cookie_can_write_private_or_admin_data(self):
-        for path in ('/api/preferences','/api/wishlist/3','/api/collection/custom','/api/update','/api/guest-import/apply'):
+        for path in ('/api/preferences','/api/wishlist/3','/api/collection/custom','/api/series/follow','/api/update','/api/guest-import/apply'):
             self.assertEqual(self.request(path,'POST',{})[0],401)
+        self.assertEqual(self.request('/api/series?followed=1','GET')[0],401)
         self.assertEqual(self.request('/api/guest/wishlist/3','POST',{})[0],403)
+        self.assertEqual(self.request('/api/guest/series/follow','POST',{})[0],403)
         self.assertEqual(self.request('/api/collection/3','DELETE')[0],401)
         self.migrate.assert_not_called()
 

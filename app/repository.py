@@ -1154,6 +1154,10 @@ def list_series(
     limit: int = 100,
     offset: int = 0,
 ) -> dict[str, Any]:
+    raw_followed = filters.get("followed", "")
+    if raw_followed not in {"", "0", "1"}:
+        raise ValueError("無效的追蹤篩選")
+    followed_only = raw_followed == "1"
     where = ["b.series_key IS NOT NULL", "b.series_key <> ''"]
     values: list[Any] = []
     if filters.get("q"):
@@ -1163,15 +1167,21 @@ def list_series(
     from .filters import add_publisher_filter
     add_publisher_filter(filters, where, values)
     clause = " AND ".join(where)
+    follow_join = (
+        "JOIN followed_series fs ON fs.user_id = %s AND fs.publisher_id = b.publisher_id "
+        "AND fs.normalized_series = b.series_key AND fs.media_type = b.media_type "
+    )
     with transaction() as connection:
         with connection.cursor() as cursor:
+            count_values = [user_id, *values] if followed_only else values
             cursor.execute(
                 "SELECT COUNT(*) AS total FROM ("
                 "SELECT b.publisher_id, b.series_key, b.media_type "
                 "FROM books b JOIN publishers p ON p.id = b.publisher_id "
+                f"{follow_join if followed_only else ''}"
                 f"WHERE {clause} GROUP BY b.publisher_id, b.series_key, b.media_type"
                 ") grouped_series",
-                values,
+                count_values,
             )
             total = int(cursor.fetchone()["total"])
             cursor.execute(
@@ -1186,19 +1196,31 @@ def list_series(
                 "SUM(b.release_status = 'scheduled') AS scheduled_count, "
                 "SUM(c.book_id IS NOT NULL) AS owned_count, "
                 "MAX(fs.normalized_series IS NOT NULL) AS is_following, "
+                "COALESCE(MAX(fs.follow_scope), '') AS follow_scope, "
                 "SUBSTRING_INDEX(GROUP_CONCAT(b.cover_url ORDER BY b.release_date DESC "
                 "SEPARATOR '\\n'), '\\n', 1) AS cover_url "
                 "FROM books b JOIN publishers p ON p.id = b.publisher_id "
                 "LEFT JOIN collection_items c ON c.book_id = b.id AND c.user_id = %s "
-                "LEFT JOIN followed_series fs ON fs.user_id = %s AND fs.publisher_id = b.publisher_id "
-                "AND fs.normalized_series = b.series_key AND fs.media_type = b.media_type "
+                f"{follow_join if followed_only else 'LEFT ' + follow_join}"
                 f"WHERE {clause} GROUP BY b.publisher_id, p.id, p.code, p.name, "
                 "b.series_key, b.media_type "
-                "ORDER BY MAX(b.release_date) DESC, MIN(b.series_title) LIMIT %s OFFSET %s",
+                "ORDER BY MAX(b.release_date) DESC, MIN(b.series_title), p.code, b.media_type "
+                "LIMIT %s OFFSET %s",
                 [user_id, user_id, *values, min(max(limit, 1), 200), max(offset, 0)],
             )
             items = [serialize_row(row) for row in cursor.fetchall()]
     return {"items": items, "total": total, "limit": limit, "offset": offset}
+
+
+def _normalize_supplied_series_key(series_key_value: str | None) -> str:
+    if series_key_value is None:
+        return ""
+    if not isinstance(series_key_value, str):
+        raise ValueError("無效的系列識別")
+    cleaned = series_key_value.strip()
+    if len(cleaned) > 190:
+        raise ValueError("無效的系列識別")
+    return cleaned
 
 
 def get_series(
@@ -1206,8 +1228,9 @@ def get_series(
     publisher_code: str,
     series_title: str,
     media_type: str = "",
+    series_key_value: str | None = None,
 ) -> dict[str, Any] | None:
-    requested_key = series_key(series_title, publisher_code)
+    requested_key = _normalize_supplied_series_key(series_key_value) or series_key(series_title, publisher_code)
     with transaction() as connection:
         with connection.cursor() as cursor:
             cursor.execute(
@@ -1246,7 +1269,7 @@ def get_series(
     return {
         "publisher_code": publisher_code,
         "publisher_name": exact[0]["publisher_name"],
-        "series_title": canonical_series_title(series_title, publisher_code),
+        "series_title": canonical_series_title(series_title, publisher_code) or exact[0]["series_title"] or "",
         "series_key": requested_key,
         "media_type": exact[0]["media_type"],
         "numeric_volumes": numeric_volumes,
@@ -1256,16 +1279,44 @@ def get_series(
 
 
 def set_series_follow(user_id: int, publisher_code: str, series_title: str,
-                      media_type: str, following: bool, scope: str = "future") -> int:
-    from .series_follow import set_follow
-    normalized = series_key(series_title, publisher_code)
+                      media_type: str, following: bool, scope: str = "future",
+                      series_key_value: str | None = None) -> int:
+    from .series_follow import set_follow, validate_scope
+    validate_scope(scope)
+    if media_type not in {"novel", "manga", "unknown", "mixed"}:
+        raise ValueError("請指定漫畫或輕小說類型")
+    supplied_key = _normalize_supplied_series_key(series_key_value)
+    normalized = supplied_key or series_key(series_title, publisher_code)
     if not normalized:
         raise ValueError("系列名稱不可為空")
+    display_title = canonical_series_title(series_title, publisher_code)
     with transaction() as connection:
         publisher_id = get_publisher_id(connection, publisher_code)
         with connection.cursor() as cursor:
-            return set_follow(cursor,user_id,publisher_id,normalized,media_type,
-                              canonical_series_title(series_title,publisher_code),following,scope,cloud=True)
+            if not supplied_key:
+                cursor.execute(
+                    "SELECT DISTINCT canonical_key FROM series_aliases "
+                    "WHERE publisher_id = %s AND approved = TRUE "
+                    "AND (alias_key = %s OR canonical_title = %s) LIMIT 2",
+                    (publisher_id, normalized, series_title.strip()),
+                )
+                alias_rows = cursor.fetchall()
+                if len(alias_rows) == 1:
+                    normalized = str(alias_rows[0]["canonical_key"])
+            if following:
+                cursor.execute(
+                    "SELECT series_title FROM books WHERE publisher_id = %s "
+                    "AND series_key = %s AND media_type = %s LIMIT 1",
+                    (publisher_id, normalized, media_type),
+                )
+                matched = cursor.fetchone()
+                if not matched:
+                    raise KeyError("找不到對應的系列書目")
+                display_title = display_title or str(matched.get("series_title") or "") or normalized
+            else:
+                display_title = display_title or normalized
+            return set_follow(cursor, user_id, publisher_id, normalized, media_type,
+                              display_title, following, scope, cloud=True)
 
 
 def quality_report(limit: int = 50) -> dict[str, Any]:

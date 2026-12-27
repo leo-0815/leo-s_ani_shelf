@@ -237,12 +237,82 @@ window.AniShelfGuest = (() => {
     const offset=Number(params.get("offset")||0), limit=Math.min(200,Number(params.get("limit")||100));
     return {items:rows.slice(offset,offset+limit),total:rows.length,offset,limit};
   }
+  function followedSeriesItems(data, params = null) {
+    const publishersRaw = params?.get("publishers") || params?.get("publisher") || "";
+    if (publishersRaw === "none") return [];
+    const publishers = publishersRaw ? new Set(publishersRaw.split(",").filter(Boolean)) : null;
+    const q = (params?.get("q") || "").normalize("NFKC").toLowerCase().split(/\s+/).filter(Boolean).slice(0, 8);
+    const deduped = new Map();
+    for (const book of Object.values(data.books)) {
+      if (!visible.has(book.id)) continue;
+      const canonical = book.canonical_book_id || book.id;
+      if (!deduped.has(canonical) || book.id === canonical) deduped.set(canonical, book);
+    }
+    const bySeries = new Map();
+    for (const book of deduped.values()) {
+      if (!book.series_key) continue;
+      const key = seriesKey(book);
+      if (!bySeries.has(key)) bySeries.set(key, []);
+      bySeries.get(key).push(book);
+    }
+    const rows = [];
+    for (const row of data.follows) {
+      if (publishers && !publishers.has(row.publisher)) continue;
+      const allBooks = bySeries.get(seriesKey(row)) || [];
+      if (!allBooks.length) continue;
+      const books = q.length
+        ? allBooks.filter(book => q.every(term => [book.series_title || row.series_title, book.author].some(v => String(v || "").normalize("NFKC").toLowerCase().includes(term))))
+        : allBooks;
+      if (!books.length) continue;
+      const dates = books.map(book => book.release_date).filter(Boolean).sort();
+      const coverBook = [...books]
+        .filter(book => book.cover_url)
+        .sort((a, b) => String(b.release_date || "").localeCompare(String(a.release_date || "")) || b.id - a.id)[0];
+      rows.push({
+        publisher_code: row.publisher,
+        publisher_name: books[0].publisher_name || "",
+        series_title: row.series_title || books[0].series_title || "",
+        series_key: row.series_key,
+        media_type: row.media_type,
+        book_count: books.length,
+        volume_count: new Set(books.map(book => book.volume_label).filter(value => value != null && value !== "")).size,
+        first_date: dates[0] || null,
+        last_date: dates[dates.length - 1] || null,
+        scheduled_count: books.filter(book => book.release_status === "scheduled").length,
+        owned_count: books.filter(book => Boolean(data.collection[localBookId(book, data)])).length,
+        is_following: true,
+        follow_scope: row.scope,
+        cover_url: coverBook?.cover_url || null,
+      });
+    }
+    rows.sort((a, b) =>
+      String(b.last_date || "").localeCompare(String(a.last_date || "")) ||
+      a.series_title.localeCompare(b.series_title, "zh-TW") ||
+      a.publisher_code.localeCompare(b.publisher_code) ||
+      a.media_type.localeCompare(b.media_type)
+    );
+    return rows;
+  }
   async function follow(payload,transport) {
-    const data=await read(), params=new URLSearchParams({publisher:payload.publisher,title:payload.series_title,media_type:payload.media_type});
+    const data=await read();
+    if (payload.series_key != null && typeof payload.series_key !== "string") throw new Error("無效的系列識別");
+    const requestedKey=typeof payload.series_key === "string" ? payload.series_key.trim() : "";
+    if (requestedKey.length > 190) throw new Error("無效的系列識別");
     let series;
-    const existing = data.follows.find(row=>row.publisher===payload.publisher && row.series_title===payload.series_title && row.media_type===payload.media_type);
-    if (payload.following!==false || !existing) series=await publicRead("/api/series/detail?"+params,transport,data);
-    else series={publisher_code:existing.publisher,...existing};
+    if (requestedKey) {
+      const existing = data.follows.find(row=>row.publisher===payload.publisher && row.media_type===payload.media_type && row.series_key===requestedKey);
+      if (payload.following===false) {
+        series=existing ? {publisher_code:existing.publisher,...existing} : {publisher_code:payload.publisher,series_key:requestedKey,series_title:payload.series_title||"",media_type:payload.media_type};
+      } else {
+        const params=new URLSearchParams({publisher:payload.publisher,title:payload.series_title||"",media_type:payload.media_type,series_key:requestedKey});
+        series=await publicRead("/api/series/detail?"+params,transport,data);
+      }
+    } else {
+      const params=new URLSearchParams({publisher:payload.publisher,title:payload.series_title||"",media_type:payload.media_type});
+      const existing = data.follows.find(row=>row.publisher===payload.publisher && row.media_type===payload.media_type && row.series_title===payload.series_title);
+      if (payload.following!==false || !existing) series=await publicRead("/api/series/detail?"+params,transport,data);
+      else series={publisher_code:existing.publisher,...existing};
+    }
     const scope=payload.scope || "future";
     if (!["future","all"].includes(scope)) throw new Error("追蹤範圍錯誤");
     await mutate(latest=>{
@@ -301,16 +371,22 @@ window.AniShelfGuest = (() => {
       throw new Error("此功能需要 Google 登入；訪客不會啟用雲端通知或管理功能");
     }
     if(p==="/api/preferences")return data.preferences;
-    if((/^\/api\/books\?/.test(path) && (params.get("wishlist")==="1" || params.get("collection")==="1")) || ["/api/home","/api/stats","/api/recommendations"].includes(p)) {await refresh(transport); data=await read();}
+    if (p==="/api/series" && !["","0","1"].includes(params.get("followed") || "")) throw new Error("無效的追蹤篩選");
+    if((/^\/api\/books\?/.test(path) && (params.get("wishlist")==="1" || params.get("collection")==="1")) || (p==="/api/series" && params.get("followed")==="1") || ["/api/home","/api/stats","/api/recommendations"].includes(p)) {await refresh(transport); data=await read();}
     if(p==="/api/books" && (params.get("wishlist")==="1" || params.get("collection")==="1"))return filterBooks(privateBooks(data,params.get("collection")==="1"),params);
+    if(p==="/api/series" && params.get("followed")==="1") {
+      const rows=followedSeriesItems(data,params);
+      const offset=Math.max(0,Number(params.get("offset")||0)), limit=Math.min(200,Math.max(1,Number(params.get("limit")||60)));
+      return {items:rows.slice(offset,offset+limit),total:rows.length,offset,limit};
+    }
     if(p==="/api/home") {
       const today=new Intl.DateTimeFormat("sv-SE",{timeZone:"Asia/Taipei"}).format(new Date()), end=new Date(Date.parse(today+"T00:00:00Z")+7*86400000).toISOString().slice(0,10);
       const wishes=privateBooks(data).filter(b=>b.wishlist_state!=="paused" && b.release_precision==="day" && b.release_date>=today && b.release_date<=end && !["cancelled","delayed"].includes(b.release_status)).sort((a,b)=>a.release_date.localeCompare(b.release_date));
-      return {counts:{wishlist:privateBooks(data).length,collection:privateBooks(data,true).length,followed_series:data.follows.length},items:wishes.slice(0,6),date:today};
+      return {counts:{wishlist:privateBooks(data).length,collection:privateBooks(data,true).length,followed_series:followedSeriesItems(data).length},items:wishes.slice(0,6),date:today};
     }
     if(p==="/api/stats") {
       const stats=await publicRead(path,transport,data), owned=privateBooks(data,true);
-      return {...stats,wishlist:privateBooks(data).length,followed_series:data.follows.length,purchased:owned.length,purchased_paper:owned.filter(b=>["paper","both"].includes(b.collection.owned_format)).length,purchased_digital:owned.filter(b=>["digital","both"].includes(b.collection.owned_format)).length,purchased_series:new Set(owned.filter(b=>b.series_key).map(seriesKey)).size,purchased_spend:owned.reduce((total,b)=>total+Number(b.collection.paid_price||0),0)};
+      return {...stats,wishlist:privateBooks(data).length,followed_series:followedSeriesItems(data).length,purchased:owned.length,purchased_paper:owned.filter(b=>["paper","both"].includes(b.collection.owned_format)).length,purchased_digital:owned.filter(b=>["digital","both"].includes(b.collection.owned_format)).length,purchased_series:new Set(owned.filter(b=>b.series_key).map(seriesKey)).size,purchased_spend:owned.reduce((total,b)=>total+Number(b.collection.paid_price||0),0)};
     }
     let match;
     if((match=p.match(/^\/api\/collection\/custom\/(\d+)$/))) {if(!data.custom[match[1]])throw new Error("找不到自建藏書"); return data.custom[match[1]];}
@@ -323,7 +399,10 @@ window.AniShelfGuest = (() => {
       return {items:[...rows.values()].slice(0,60),series_prompts:[],purchased_count:privateBooks(data,true).length,followed_count:data.follows.length};
     }
     const result=await publicRead(path,transport,data);
-    if (p==="/api/series") result.items=result.items.map(row=>({...row,is_following:data.follows.some(f=>seriesKey(f)===seriesKey(row))}));
+    if (p==="/api/series") result.items=result.items.map(row=>{
+      const found=data.follows.find(f=>seriesKey(f)===seriesKey(row));
+      return {...row,is_following:Boolean(found),follow_scope:found?.scope || ""};
+    });
     else if (p==="/api/series/detail") {
       while(result.has_more) {
         const next=new URLSearchParams(params); next.set("offset",result.next_offset);

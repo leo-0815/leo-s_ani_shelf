@@ -158,5 +158,114 @@ const write=(p,payload)=>guest.api(p,{method:'POST',body:JSON.stringify(payload)
     assert.equal(complete.follows[0].seen.length,size);
     assert.equal(complete.refreshCursor,undefined);
   }
-  console.log('Guest storage, privacy, 100/300/1000-book tracking and interrupted cursor resume OK');
+  // Followed-series shelf: empty, scopes, same-title publisher/media separation,
+  // content preferences (hidden != unfollow), cross-page pagination, and stop-follow refresh.
+  saved=guest.empty();guest.reset();
+  const followedCalls=[];
+  const multiCatalog=[
+    {id:101,title:'同名作 1',series_title:'同名作',series_key:'same',volume_label:'1',publisher_code:'pubA',publisher_name:'甲社',media_type:'manga',release_status:'scheduled',release_date:'2026-10-20',release_precision:'day',content_rating:'general',bl_category:'',author:'作者A',cover_url:'https://example.invalid/101.jpg'},
+    {id:102,title:'同名作 1',series_title:'同名作',series_key:'same',volume_label:'1',publisher_code:'pubA',publisher_name:'甲社',media_type:'novel',release_status:'available',release_date:'2026-10-18',release_precision:'day',content_rating:'general',bl_category:'',author:'作者A',cover_url:'https://example.invalid/102.jpg'},
+    {id:103,title:'同名作 1',series_title:'同名作',series_key:'same',volume_label:'1',publisher_code:'pubB',publisher_name:'乙社',media_type:'manga',release_status:'available',release_date:'2026-10-15',release_precision:'day',content_rating:'general',bl_category:'',author:'作者B',cover_url:'https://example.invalid/103.jpg'},
+    {id:104,title:'限制級系列 1',series_title:'限制級系列',series_key:'adult',volume_label:'1',publisher_code:'pubA',publisher_name:'甲社',media_type:'novel',release_status:'scheduled',release_date:'2026-10-25',release_precision:'day',content_rating:'restricted_18',bl_category:'',author:'作者C',cover_url:'https://example.invalid/104.jpg'},
+    {id:105,title:'系列丙 1',series_title:'系列丙',series_key:'s3',volume_label:'1',publisher_code:'pubB',publisher_name:'乙社',media_type:'novel',release_status:'available',release_date:'2026-10-12',release_precision:'day',content_rating:'general',bl_category:'',author:'作者D',cover_url:'https://example.invalid/105.jpg'},
+    {id:106,title:'系列丁 1',series_title:'系列丁',series_key:'s4',volume_label:'1',publisher_code:'pubA',publisher_name:'甲社',media_type:'manga',release_status:'available',release_date:'2026-10-10',release_precision:'day',content_rating:'general',bl_category:'',author:'作者E',cover_url:'https://example.invalid/106.jpg'},
+  ];
+  const visibleForMode=(book,mode)=>mode==='all' || (mode==='r18' && !book.bl_category) || (mode==='bl' && book.content_rating!=='restricted_18') || (book.content_rating!=='restricted_18' && !book.bl_category);
+  const multiTransport=async(url,options={})=>{
+    followedCalls.push([url,options]);
+    const u=new URL(url,'https://test.invalid');
+    if(u.pathname==='/api/guest/series/detail') {
+      const mode=u.searchParams.get('content_mode') || 'general';
+      const pub=u.searchParams.get('publisher'), title=u.searchParams.get('title'), media=u.searchParams.get('media_type'), key=u.searchParams.get('series_key');
+      const items=multiCatalog.filter(b=>b.publisher_code===pub && b.media_type===media && (key ? b.series_key===key : b.series_title===title) && visibleForMode(b,mode));
+      return {items:copy(items),publisher_code:pub,series_title:title || items[0].series_title,series_key:items[0].series_key,media_type:media,has_more:false};
+    }
+    if(u.pathname==='/api/guest/resolve') {
+      const body=JSON.parse(options.body);
+      const mode=body.content_mode || 'general';
+      const items=multiCatalog.filter(b=>visibleForMode(b,mode) && body.series.some(s=>s.publisher===b.publisher_code && s.series_key===b.series_key && s.media_type===b.media_type));
+      return {items:copy(items),has_more:false,next_after_id:items.at(-1)?.id || 0};
+    }
+    if(u.pathname==='/api/guest/book-batch') {
+      const mode=u.searchParams.get('content_mode') || 'general';
+      const ids=u.searchParams.get('ids').split(',').map(Number);
+      return {items:copy(multiCatalog.filter(b=>ids.includes(b.id) && visibleForMode(b,mode)))};
+    }
+    if(u.pathname==='/api/guest/books/101') return copy(multiCatalog[0]);
+    if(u.pathname==='/api/guest/series') {
+      const mode=u.searchParams.get('content_mode') || 'general';
+      return {items:multiCatalog.filter(b=>visibleForMode(b,mode)).map(b=>({publisher_code:b.publisher_code,publisher_name:b.publisher_name,series_title:b.series_title,series_key:b.series_key,media_type:b.media_type,book_count:1,volume_count:1,first_date:b.release_date,last_date:b.release_date,scheduled_count:b.release_status==='scheduled'?1:0,cover_url:b.cover_url})),total:6,offset:0,limit:60};
+    }
+    if(u.pathname==='/api/guest/stats') return {total:6,scheduled:2,available:4,unknown:0,scheduled_undated:0};
+    throw Error('Unexpected guest network '+url);
+  };
+  const emptyFollowed=await guest.api('/api/series?followed=1&limit=2&offset=0',{},multiTransport);
+  assert.equal(emptyFollowed.total,0);assert.equal(emptyFollowed.items.length,0);
+  await assert.rejects(guest.api('/api/series?followed=bad',{},multiTransport),/追蹤/);
+  await guest.api('/api/preferences',{method:'POST',body:JSON.stringify({content_mode:'all'})},multiTransport);
+  await guest.api('/api/wishlist/101',{method:'POST',body:JSON.stringify({state:'purchased',notes:'KEEP_GUEST'})},multiTransport);
+  await guest.api('/api/series/follow',{method:'POST',body:JSON.stringify({publisher:'pubA',series_title:'同名作',media_type:'manga',scope:'future',following:true})},multiTransport);
+  await guest.api('/api/series/follow',{method:'POST',body:JSON.stringify({publisher:'pubB',series_title:'同名作',media_type:'manga',scope:'all',following:true})},multiTransport);
+  await guest.api('/api/series/follow',{method:'POST',body:JSON.stringify({publisher:'pubA',series_title:'限制級系列',media_type:'novel',scope:'future',following:true})},multiTransport);
+  await guest.api('/api/series/follow',{method:'POST',body:JSON.stringify({publisher:'pubB',series_title:'系列丙',media_type:'novel',scope:'all',following:true})},multiTransport);
+  await guest.api('/api/series/follow',{method:'POST',body:JSON.stringify({publisher:'pubA',series_title:'系列丁',media_type:'manga',scope:'future',following:true})},multiTransport);
+  // All-series tab annotates follow_scope for followed items only (pubA novel stays unfollowed).
+  const allSeriesTab=await guest.api('/api/series?limit=60&offset=0',{},multiTransport);
+  const byId=new Map(allSeriesTab.items.map(r=>[`${r.publisher_code}:${r.series_key}:${r.media_type}`,r]));
+  assert.equal(byId.get('pubA:same:manga').follow_scope,'future');
+  assert.equal(byId.get('pubA:same:novel').is_following,false);
+  assert.equal(byId.get('pubA:same:novel').follow_scope,'');
+  assert.equal(byId.get('pubB:same:manga').follow_scope,'all');
+  // Cross-page pagination on followed=1 (5 items across 3 pages of size 2).
+  const fp1=await guest.api('/api/series?followed=1&limit=2&offset=0',{},multiTransport);
+  const fp2=await guest.api('/api/series?followed=1&limit=2&offset=2',{},multiTransport);
+  const fp3=await guest.api('/api/series?followed=1&limit=2&offset=4',{},multiTransport);
+  assert.equal(fp1.total,5);assert.equal(fp2.total,5);assert.equal(fp3.total,5);
+  assert.deepEqual([...fp1.items,...fp2.items,...fp3.items].map(r=>`${r.publisher_code}:${r.series_key}:${r.media_type}`),
+    ['pubA:adult:novel','pubA:same:manga','pubB:same:manga','pubB:s3:novel','pubA:s4:manga']);
+  // Publisher and query filters run before count & pagination.
+  const pubBOnly=await guest.api('/api/series?followed=1&publishers=pubB&limit=1&offset=0',{},multiTransport);
+  assert.equal(pubBOnly.total,2);assert.equal(pubBOnly.items.length,1);assert.equal(pubBOnly.items[0].publisher_code,'pubB');
+  // Content preference hides R18 series from list, home, and stats WITHOUT deleting the follow.
+  await guest.api('/api/preferences',{method:'POST',body:JSON.stringify({content_mode:'general'})},multiTransport);
+  const genFollowed=await guest.api('/api/series?followed=1&limit=60&offset=0',{},multiTransport);
+  assert.equal(genFollowed.total,4);
+  assert.ok(!genFollowed.items.some(r=>r.series_key==='adult'));
+  assert.equal((await guest.api('/api/home',{},multiTransport)).counts.followed_series,4);
+  assert.equal((await guest.api('/api/stats',{},multiTransport)).followed_series,4);
+  assert.equal((await guest.read()).follows.length,5,'hiding by preference must not unfollow');
+  // Switching back to all restores the hidden followed series.
+  await guest.api('/api/preferences',{method:'POST',body:JSON.stringify({content_mode:'all'})},multiTransport);
+  assert.equal((await guest.api('/api/series?followed=1&limit=60&offset=0',{},multiTransport)).total,5);
+  assert.equal((await guest.api('/api/home',{},multiTransport)).counts.followed_series,5);
+  // Stop following pubA/same/manga updates list & home count while preserving pubB/same/manga, wishlist, and collection.
+  await guest.api('/api/series/follow',{method:'POST',body:JSON.stringify({publisher:'pubA',series_title:'同名作',series_key:'same',media_type:'manga',following:false})},multiTransport);
+  const afterStop=await guest.api('/api/series?followed=1&limit=60&offset=0',{},multiTransport);
+  assert.equal(afterStop.total,4);
+  assert.ok(!afterStop.items.some(r=>r.publisher_code==='pubA' && r.series_key==='same'));
+  assert.ok(afterStop.items.some(r=>r.publisher_code==='pubB' && r.series_key==='same' && r.follow_scope==='all'));
+  assert.equal((await guest.api('/api/home',{},multiTransport)).counts.followed_series,4);
+  const afterData=await guest.read();
+  assert.equal(afterData.collection[101].notes,'KEEP_GUEST');
+  assert.ok(afterData.wishlist[101]);
+  // Same publisher + same media + same display title, distinct series_key (alpha vs beta):
+  // stopping beta with series_key MUST remove only beta and keep alpha intact.
+  multiCatalog.push(
+    {id:107,title:'重名顯示 1',series_title:'重名顯示',series_key:'alpha',volume_label:'1',publisher_code:'pubA',publisher_name:'甲社',media_type:'manga',release_status:'scheduled',release_date:'2026-10-22',release_precision:'day',content_rating:'general',bl_category:'',author:'作者F',cover_url:null},
+    {id:108,title:'重名顯示 1',series_title:'重名顯示',series_key:'beta',volume_label:'1',publisher_code:'pubA',publisher_name:'甲社',media_type:'manga',release_status:'scheduled',release_date:'2026-10-21',release_precision:'day',content_rating:'general',bl_category:'',author:'作者G',cover_url:null},
+  );
+  await guest.api('/api/series/follow',{method:'POST',body:JSON.stringify({publisher:'pubA',series_title:'重名顯示',series_key:'alpha',media_type:'manga',scope:'future',following:true})},multiTransport);
+  await guest.api('/api/series/follow',{method:'POST',body:JSON.stringify({publisher:'pubA',series_title:'重名顯示',series_key:'beta',media_type:'manga',scope:'all',following:true})},multiTransport);
+  await guest.api('/api/series/follow',{method:'POST',body:JSON.stringify({publisher:'pubA',series_title:'重名顯示',series_key:'beta',media_type:'manga',following:false})},multiTransport);
+  const remainingSameDisplay=(await guest.read()).follows.filter(f=>f.series_title==='重名顯示');
+  assert.deepEqual(remainingSameDisplay.map(f=>f.series_key),['alpha'],'stopping beta must remove only beta and keep alpha');
+  // Stopping an unfollowed key with the same display title must NOT fall back to deleting alpha.
+  await guest.api('/api/series/follow',{method:'POST',body:JSON.stringify({publisher:'pubA',series_title:'重名顯示',series_key:'gamma',media_type:'manga',following:false})},multiTransport);
+  assert.deepEqual((await guest.read()).follows.filter(f=>f.series_title==='重名顯示').map(f=>f.series_key),['alpha'],'unknown series_key must not fall back to same-title alpha');
+  // Every guest request stays strictly on /api/guest/* public endpoints.
+  for(const [url] of followedCalls) {
+    assert.ok(url.startsWith('/api/guest/'),'guest followed shelf must never call account endpoints: '+url);
+    assert.ok(!url.includes('followed=1'),'guest followed filter must never hit public cache');
+  }
+  console.log('Guest storage, privacy, 100/300/1000-book tracking, followed-series shelf and interrupted cursor resume OK');
 })().catch(error=>{console.error(error);process.exit(1);});
