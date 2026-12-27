@@ -3,7 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Event, Lock
 from unittest.mock import patch
 
-from app.abuse import RequestError
+from app.abuse import ReadSessionHints, RequestError
 from app.auth import SESSION_COOKIE
 from app.db import DatabaseUnavailable
 from app.resource_guards import ResourceGuard, ReadDenied, protected_read, read_cost
@@ -187,7 +187,10 @@ class ResourceTests(unittest.TestCase):
 
 
 class ResourceHTTPTests(unittest.TestCase):
-    setUp=guest_tests.GuestHTTPTests.setUp
+    def setUp(self):
+        guest_tests.GuestHTTPTests.setUp(self)
+        self.stack.enter_context(patch('app.server.READ_SESSION_HINTS', ReadSessionHints(clock=lambda: self.now[0])))
+
     cleanup=guest_tests.GuestHTTPTests.cleanup
     request=guest_tests.GuestHTTPTests.request
 
@@ -238,6 +241,139 @@ class ResourceHTTPTests(unittest.TestCase):
             for path in ('/api/quality','/api/release-checks','/api/export.json'):
                 self.assertEqual(self.request(path,headers={'Cookie':SESSION_COOKIE+'=real'})[0],403)
             self.assertEqual(guard.snapshot()['global_cost_used'],0)
+
+    def test_only_verified_listed_account_can_exceed_both_personal_read_limits(self):
+        user = {'id': 7, 'role': 'user', 'general_audience': True}
+        headers = {'Cookie': SESSION_COOKIE + '=' + 'a' * 64}
+        other = {'Cookie': SESSION_COOKIE + '=' + 'b' * 64, 'X-User-Id': '7'}
+        guard = ResourceGuard(clock=lambda: 0, minute_budget=6, hour_budget=6, max_wait=0)
+        self.auth.side_effect = lambda cookie: (
+            user if cookie == headers['Cookie'] else {**user, 'id': 8} if cookie == other['Cookie'] else None
+        )
+        with (patch('app.server.read_allowlist_user_ids', return_value=frozenset({7})),
+              patch('app.server.RESOURCES', guard),
+              patch('app.server.list_books', return_value={'items': []}) as load):
+            for _ in range(21):
+                self.assertEqual(self.request('/api/books', headers=headers)[0], 200)
+            self.assertEqual(self.request('/api/books?user_id=7', headers=other)[0], 200)
+            self.assertEqual(self.request('/api/books?user_id=7', headers=other)[0], 200)
+            status, _, data = self.request('/api/books?user_id=7', headers=other)
+            self.assertEqual((status, data['rate_limit_bucket']), (429, 'read-budget'))
+            self.assertEqual(self.request('/api/books?limit=201', headers=headers)[0], 400)
+            self.assertEqual(self.request('/api/books?user_id=7', headers={'Cookie': headers['Cookie'] + 'wrong'})[0], 401)
+            self.assertEqual(load.call_count, 23)
+            self.assertEqual(guard.snapshot()['global_cost_used'], 69)
+
+    def test_allowlist_keeps_capacity_global_budget_and_db_circuit(self):
+        self.auth.return_value = {'id': 7, 'role': 'user', 'general_audience': True}
+        headers = {'Cookie': SESSION_COOKIE + '=' + 'a' * 64}
+        with (patch('app.server.read_allowlist_user_ids', return_value=frozenset({7})),
+              patch('app.server.list_books', return_value={'items': []}) as load):
+            guard = ResourceGuard(clock=lambda: 0, minute_budget=1, global_budget=3, max_wait=0, concurrency=1)
+            with patch('app.server.RESOURCES', guard):
+                with guard.read('test', '/api/books/1', {}):
+                    self.assertEqual(self.request('/api/books', headers=headers)[0], 503)
+                self.assertEqual(self.request('/api/books', headers=headers)[0], 503)
+                self.assertEqual(guard.snapshot()['global_denied'], 1)
+            guard = ResourceGuard(clock=lambda: 0, max_wait=0)
+            guard.cooldown_until = 10
+            with patch('app.server.RESOURCES', guard):
+                self.assertEqual(self.request('/api/books', headers=headers)[0], 503)
+                self.assertEqual(guard.snapshot()['circuit_denied'], 1)
+            load.assert_not_called()
+
+    def test_allowlist_does_not_apply_to_auth_guest_admin_or_write(self):
+        self.auth.return_value = {'id': 7, 'role': 'user', 'general_audience': True, 'csrf_token': 'csrf'}
+        headers = {'Cookie': SESSION_COOKIE + '=' + 'a' * 64, 'X-CSRF-Token': 'csrf'}
+        with (patch('app.server.read_allowlist_user_ids', return_value=frozenset({7})),
+              patch('app.server.set_preferences', return_value={'ok': True}) as save):
+            self.assertEqual(self.request('/api/quality', headers=headers)[0], 403)
+            self.assertEqual(self.request('/api/export.json', headers=headers)[0], 403)
+            for _ in range(20):
+                self.assertEqual(self.request('/api/auth/me', headers=headers)[0], 200)
+                self.assertEqual(self.request('/api/preferences', 'POST', {'general_audience': True}, headers)[0], 200)
+                self.assertEqual(self.request('/api/guest/books')[0], 200)
+            self.assertEqual(self.request('/api/auth/me', headers=headers)[0], 429)
+            self.assertEqual(self.request('/api/preferences', 'POST', {'general_audience': True}, headers)[0], 429)
+            self.assertEqual(self.request('/api/guest/books')[0], 429)
+            self.assertEqual(save.call_count, 20)
+
+    def test_login_lookup_fuse_still_applies_on_allowlisted_reads(self):
+        from app import server
+        self.auth.return_value = {'id': 7, 'role': 'user', 'general_audience': True}
+        token = 'a' * 64
+        headers = {'Cookie': SESSION_COOKIE + '=' + token}
+        with (patch('app.server.read_allowlist_user_ids', return_value=frozenset({7})),
+              patch('app.server.list_books', return_value={'items': []}) as load):
+            self.assertEqual(self.request('/api/books', headers=headers)[0], 200)
+            self.auth.reset_mock()
+            load.reset_mock()
+            pre_key = f"pre:{server.session_identity(token, '')}:browse"
+            for _ in range(20):
+                self.assertEqual(server.LIMITER.check(pre_key), 0)
+            for _ in range(399):
+                self.assertEqual(server.LIMITER.check('auth-lookup-budget', 400), 0)
+            self.assertEqual(self.request('/api/books', headers=headers)[0], 429)
+            self.auth.assert_not_called()
+            load.assert_not_called()
+
+    def test_exhausted_unlisted_or_invalid_session_retries_do_not_use_auth_budget(self):
+        from app import server
+        guard = ResourceGuard(clock=lambda: 0, minute_budget=100, max_wait=0)
+        with (patch('app.server.read_allowlist_user_ids', return_value=frozenset({7})),
+              patch('app.server.RESOURCES', guard),
+              patch('app.server.list_books', return_value={'items': []}) as load):
+            auth_key = 'auth-lookup-budget'
+            for i, (user, expected) in enumerate(((None, 401), ({'id': 8, 'role': 'user'}, 200))):
+                headers = {'Cookie': SESSION_COOKIE + '=' + str(i) * 64}
+                self.auth.return_value = user
+                for _ in range(20):
+                    self.assertEqual(self.request('/api/books', headers=headers)[0], expected)
+                for _ in range(10):
+                    self.assertEqual(self.request('/api/books', headers=headers)[0], 429)
+                self.assertEqual(self.auth.call_count, 20 * (i + 1))
+                self.assertEqual(len(server.LIMITER.entries[auth_key]), 20 * (i + 1))
+            self.assertEqual(load.call_count, 20)
+
+    def test_warm_hint_never_authorizes_revoked_session(self):
+        from app import server
+        token = 'a' * 64
+        headers = {'Cookie': SESSION_COOKIE + '=' + token}
+        self.auth.return_value = {'id': 7, 'role': 'user'}
+        with (patch('app.server.read_allowlist_user_ids', return_value=frozenset({7})),
+              patch('app.server.list_books', return_value={'items': []}) as load):
+            self.assertEqual(self.request('/api/books', headers=headers)[0], 200)
+            self.assertTrue(server.READ_SESSION_HINTS.known(server.session_identity(token, ''), frozenset({7})))
+            self.auth.return_value = None
+            self.assertEqual(self.request('/api/books', headers=headers)[0], 401)
+            self.assertFalse(server.READ_SESSION_HINTS.known(server.session_identity(token, ''), frozenset({7})))
+            self.assertEqual(self.auth.call_count, 2)
+            load.assert_called_once()
+
+    def test_exempt_metadata_does_not_spend_nonexempt_session_quota(self):
+        self.auth.return_value = {'id': 7, 'role': 'user'}
+        headers = {'Cookie': SESSION_COOKIE + '=' + 'a' * 64}
+        with (patch('app.server.read_allowlist_user_ids', return_value=frozenset({7})),
+              patch('app.server.stats', return_value={'total': 0})):
+            for _ in range(25):
+                self.assertEqual(self.request('/api/stats', headers=headers)[0], 200)
+            for _ in range(20):
+                self.assertEqual(self.request('/api/preferences', headers=headers)[0], 200)
+            self.assertEqual(self.request('/api/preferences', headers=headers)[0], 429)
+            self.assertEqual(self.request('/api/stats', headers=headers)[0], 200)
+
+    def test_read_allowlist_keeps_individual_cost_limits_on_export_calendar_and_admin_quality(self):
+        self.auth.return_value = {'id': 7, 'role': 'admin'}
+        headers = {'Cookie': SESSION_COOKIE + '=' + 'a' * 64}
+        # Stub output format only (the shared HTTP fixture expects JSON).
+        from app.server import Handler
+        with (patch('app.server.read_allowlist_user_ids', return_value=frozenset({7})),
+              patch.object(Handler, '_authenticated_get', lambda handler, parsed, user: handler._json({'ok': True}))):
+            for path, budget in (('/api/export.csv?wishlist=1', 20), ('/api/calendar.ics', 20), ('/api/quality', 8)):
+                with self.subTest(path=path), patch('app.server.RESOURCES', ResourceGuard(clock=lambda: 0, minute_budget=budget, max_wait=0)):
+                    self.assertEqual(self.request(path, headers=headers)[0], 200)
+                    status, _, data = self.request(path, headers=headers)
+                    self.assertEqual((status, data['rate_limit_bucket']), (429, 'read-budget'))
 
 
 if __name__=='__main__':unittest.main()

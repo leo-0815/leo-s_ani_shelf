@@ -177,11 +177,12 @@ class ResourceGuard:
                     self.bad_reads.clear()
 
     @contextmanager
-    def read(self, owner, path, query, payload=None):
+    def read(self, owner, path, query, payload=None, *, exempt_personal_budget=False):
         cost = read_cost(path, query, payload)
         started = self.clock()
         with self.lock:
-            self._charge(owner, cost, started)
+            if not exempt_personal_budget:
+                self._charge(owner, cost, started)
             self._reserve(started, cost)
         failed = False
         try:

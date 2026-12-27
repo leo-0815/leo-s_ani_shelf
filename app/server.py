@@ -14,7 +14,7 @@ from time import monotonic
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from .abuse import LIMITER, RequestError, category, csv_cell, session_identity, validate_query
+from .abuse import LIMITER, READ_SESSION_HINTS, RequestError, category, csv_cell, session_identity, validate_query
 from . import guest
 from .resource_guards import RESOURCES, ReadDenied, protected_read
 
@@ -34,7 +34,7 @@ from .auth import (
 from .collection import set_owned, remove_owned, save_custom, get_custom
 from .home import home_snapshot
 from .preferences import get_preferences, set_preferences, visibility_scope, publisher_visible, content_mode, preference_values
-from .config import ROOT, get_settings
+from .config import ROOT, get_settings, read_allowlist_user_ids
 from .catalog_sync import PROTOCOL_VERSION, ingest_catalog_books
 from .models import SYNC_HASH_VERSION
 from .crawler import create_job, get_job
@@ -182,11 +182,14 @@ class Handler(BaseHTTPRequestHandler):
         retry = LIMITER.check(key, limit, seconds)
         if not retry:
             return True
+        self._rate_limited(bucket, retry)
+        return False
+
+    def _rate_limited(self, bucket: str, retry: int) -> None:
         self._retry_after = retry
         self.close_connection = True
         self._json({"error": f"操作較頻繁，請等待 {retry} 秒後再試", "retry_after": retry,
                     "rate_limit_bucket": bucket}, HTTPStatus.TOO_MANY_REQUESTS)
-        return False
 
     def _guard_request(self, parsed: Any, method: str, user: dict | None = None) -> bool:
         bucket = category(parsed.path, method)
@@ -203,6 +206,31 @@ class Handler(BaseHTTPRequestHandler):
         identity = "guest:" + visitor if visitor and not token else session_identity(token, peer)
         return self._rate_check(f"pre:{identity}:{bucket}", bucket)
 
+    def _allowlist_read_user(self, parsed: Any, token: str, allowlist: frozenset[int]) -> dict[str, Any] | None:
+        validate_query(parsed)
+        session_hash = session_identity(token, "")
+        bucket = category(parsed.path, "GET")
+        pre_key = f"pre:{session_hash}:{bucket}"
+        known = READ_SESSION_HINTS.known(session_hash, allowlist)
+        ticket = None
+        if not known:
+            retry, ticket = LIMITER.reserve(pre_key)
+            if retry:
+                self._rate_limited(bucket, retry)
+                return None  # Never look up an unknown session after its precheck is exhausted.
+        if not self._rate_check("auth-lookup-budget", "auth", 400):
+            return None
+        user = self._verified_session_user()
+        if user and user["id"] in allowlist:
+            if ticket is not None:
+                LIMITER.release(pre_key, ticket)
+            READ_SESSION_HINTS.remember(session_hash, user["id"])
+        elif known:
+            READ_SESSION_HINTS.forget(session_hash)
+            if user and not self._rate_check(pre_key, bucket):
+                return None
+        return user
+
     def _server_failure(self, status: HTTPStatus = HTTPStatus.INTERNAL_SERVER_ERROR) -> None:
         # Never return SQL, credentials, SMTP replies or upstream response bodies.
         import sys
@@ -213,6 +241,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         try:
             parsed = urlparse(self.path)
+            verified_user = None
+            allowlist = frozenset()
             if parsed.path == "/api/health":
                 self._health()
                 return
@@ -220,7 +250,17 @@ class Handler(BaseHTTPRequestHandler):
                 self._guest_get(parsed)
                 return
             if (parsed.path.startswith("/api/") and not parsed.path.startswith("/api/catalog-sync/")) or parsed.path.startswith("/auth/"):
-                if not self._guard_request(parsed, "GET"):
+                if re.fullmatch(
+                    r"/api/(?:books(?:/[0-9]+(?:/recommendations)?)?|series(?:/detail)?|"
+                    r"upcoming|recommendations|home|stats|publishers)", parsed.path,
+                ):
+                    allowlist = read_allowlist_user_ids()
+                session = cookie_value(self.headers.get("Cookie"), SESSION_COOKIE) if allowlist else ""
+                if session:
+                    verified_user = self._allowlist_read_user(parsed, session, allowlist)
+                    if not verified_user:
+                        return
+                elif not self._guard_request(parsed, "GET"):
                     return
             if parsed.path == "/api/auth/config":
                 self._json({"google_enabled": get_settings().auth_configured})
@@ -246,15 +286,17 @@ class Handler(BaseHTTPRequestHandler):
             if not parsed.path.startswith("/api/"):
                 self._static(parsed.path)
                 return
-            user = self._require_user()
-            if user and self._guard_request(parsed, "GET", user):
+            user = verified_user or self._require_user()
+            exempt = bool(user and user["id"] in allowlist)
+            if user and (exempt or self._guard_request(parsed, "GET", user)):
                 if protected_read(parsed.path):
                     query = {key: values[0] for key, values in parse_qs(parsed.query).items()}
                     admin_only = parsed.path in {"/api/quality", "/api/release-checks"} or (
                         parsed.path.startswith("/api/export.") and query.get("wishlist") != "1" and query.get("collection") != "1")
                     if admin_only and not self._require_admin(user):
                         return
-                    with RESOURCES.read(f"user:{user['id']}", parsed.path, query):
+                    with RESOURCES.read(f"user:{user['id']}", parsed.path, query,
+                                        exempt_personal_budget=exempt):
                         self._authenticated_get(parsed, user)
                 else:
                     self._authenticated_get(parsed, user)
@@ -744,6 +786,9 @@ class Handler(BaseHTTPRequestHandler):
         # It is not a replacement for the per-account 20/min category limits.
         if not self._rate_check("auth-lookup-budget", "auth", 400):
             return None
+        return self._verified_session_user()
+
+    def _verified_session_user(self) -> dict[str, Any] | None:
         user = current_user(self.headers.get("Cookie"))
         if not user:
             self._json({"error": "Authentication required"}, HTTPStatus.UNAUTHORIZED)
