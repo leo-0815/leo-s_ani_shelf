@@ -23,6 +23,7 @@ const state = {
   seriesOffset: 0,
   totalSeries: 0,
   seriesPageSize: 60,
+  seriesFilter: "all",
 };
 
 const $ = selector => document.querySelector(selector);
@@ -274,6 +275,7 @@ const issueLabels = {missing_author: "缺作者", missing_isbn: "缺 ISBN", miss
 const priorityLabels = ["一般", "稍高", "優先", "必買"];
 const formatLabels = {paper: "紙本", digital: "電子書", both: "紙本＋電子"};
 const contentModeLabels = {general: "一般向", bl: "一般向＋BL", r18: "一般向＋R18", all: "全部內容"};
+const followScopeLabels = {future: "只追蹤新書", all: "所有書籍"};
 function applyContentPreference(data) {
   const previousMode = state.contentMode;
   state.contentMode = data.content_mode || (data.general_audience ? "general" : "all");
@@ -734,8 +736,27 @@ function seriesParams() {
   });
   const q = $("#searchInput").value.trim();
   if (q) params.set("q", q);
+  if (state.seriesFilter === "followed") params.set("followed", "1");
   addPublisherParams(params);
   return params;
+}
+function renderSeriesFilterTabs() {
+  const followed = state.seriesFilter === "followed";
+  $("#seriesFilterAll").classList.toggle("active", !followed);
+  $("#seriesFilterAll").setAttribute("aria-pressed", String(!followed));
+  $("#seriesFilterFollowed").classList.toggle("active", followed);
+  $("#seriesFilterFollowed").setAttribute("aria-pressed", String(followed));
+}
+function setSeriesFilter(mode) {
+  const next = mode === "followed" ? "followed" : "all";
+  if (state.view === "series" && state.seriesFilter === next) return;
+  if (state.ready && state.view === "series") saveViewSnapshot();
+  state.seriesFilter = next;
+  state.seriesOffset = 0;
+  renderSeriesFilterTabs();
+  const hash = next === "followed" ? "#series/followed" : "#series";
+  if (location.hash !== hash) history.replaceState(null, "", hash);
+  if (state.view === "series") loadSeries(true).catch(error => toast(error.message, true));
 }
 async function loadSeries(resetPage = false) {
   const mode = state.contentMode;
@@ -744,11 +765,19 @@ async function loadSeries(resetPage = false) {
   const params = seriesParams();
   const data = await api(`/api/series?${params}`);
   if (mode !== state.contentMode || scope !== cacheScope() || view !== state.view || navigation !== navigationGeneration || String(params) !== String(seriesParams())) return;
+  if (data.total === 0) state.seriesOffset = 0;
+  if (data.total > 0 && state.seriesOffset >= data.total) {
+    state.seriesOffset = Math.floor((data.total - 1) / state.seriesPageSize) * state.seriesPageSize;
+    return loadSeries(false);
+  }
   state.series = data.items;
   state.totalSeries = data.total;
   const start = data.total ? state.seriesOffset + 1 : 0;
   const end = Math.min(state.seriesOffset + state.series.length, data.total);
-  $("#seriesCount").textContent = `共 ${data.total.toLocaleString()} 個系列 · 顯示 ${start}–${end}`;
+  const prefix = state.seriesFilter === "followed" ? "已追蹤" : "共";
+  $("#seriesCount").textContent = data.total
+    ? `${prefix} ${data.total.toLocaleString()} 個系列 · 顯示 ${start.toLocaleString()}–${end.toLocaleString()}`
+    : `${prefix} 0 個系列`;
   const page = Math.floor(state.seriesOffset / state.seriesPageSize) + 1;
   const pages = Math.max(1, Math.ceil(state.totalSeries / state.seriesPageSize));
   $("#seriesPageIndicator").textContent = `第 ${page} / ${pages} 頁`;
@@ -759,15 +788,31 @@ async function loadSeries(resetPage = false) {
 }
 
 function renderSeries() {
+  const empty = state.series.length === 0;
+  $("#seriesEmpty").classList.toggle("hidden", !empty);
+  if (empty) {
+    const followed = state.seriesFilter === "followed";
+    const filtered = Boolean($("#searchInput").value.trim() || state.selectedPublishers !== null);
+    $("#seriesEmptyTitle").textContent = followed
+      ? (filtered ? "目前沒有符合條件的已追蹤系列" : "目前沒有已追蹤的系列")
+      : "目前沒有符合的系列";
+    $("#seriesEmptyText").textContent = followed
+      ? (filtered ? "試著調整搜尋或出版社條件，或切換到全部系列。" : "可在系列書架或書籍詳情開始追蹤；符合目前瀏覽偏好的追蹤系列會顯示在這裡。")
+      : "試著調整搜尋或出版社條件。";
+    $("#seriesEmptyShowAll").classList.toggle("hidden", !followed);
+  }
   $("#seriesGrid").innerHTML = state.series.map((series, index) => {
     const cover = safeUrl(series.cover_url);
+    const scopeLabel = series.is_following ? followScopeLabels[series.follow_scope === "all" ? "all" : "future"] : "";
+    const actionLabel = series.is_following ? (state.seriesFilter === "followed" ? "停止追蹤" : "✓ 已追蹤") : "＋ 追蹤系列";
+    const ariaLabel = series.is_following ? `停止追蹤 ${series.series_title}` : `追蹤 ${series.series_title}`;
     return `<article class="series-card" data-series-index="${index}" tabindex="0">
       <div class="series-cover">${cover ? `<img src="${cover}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="this.remove()">` : "<span>A</span>"}</div>
       <div class="series-info">
         <p>${escapeHtml(series.publisher_name)} · ${escapeHtml(typeLabels[series.media_type] || "未分類")}</p>
         <h3>${escapeHtml(series.series_title)}</h3>
         <div class="series-stats"><span>${series.book_count} 個版本</span><span>${series.volume_count} 個集數</span><span>${series.scheduled_count} 本預定</span></div>
-        <button class="follow-button ${series.is_following ? "following" : ""}" data-follow-index="${index}">${series.is_following ? "✓ 已追蹤" : "＋ 追蹤系列"}</button>
+        <div class="series-actions">${scopeLabel ? `<span class="follow-scope-chip">${escapeHtml(scopeLabel)}</span>` : ""}<button class="follow-button ${series.is_following ? "following" : ""}" data-follow-index="${index}" aria-label="${escapeHtml(ariaLabel)}">${actionLabel}</button></div>
       </div>
     </article>`;
   }).join("");
@@ -786,16 +831,17 @@ function renderSeries() {
 async function toggleSeriesFollow(index) {
   const series = state.series[index];
   try {
-    await api("/api/series/follow", {
+    const saved = await api("/api/series/follow", {
       method: "POST",
       body: JSON.stringify({
         publisher: series.publisher_code,
         series_title: series.series_title,
+        series_key: series.series_key,
         media_type: series.media_type,
         following: !series.is_following,
       }),
     });
-    toast(series.is_following ? "已停止追蹤系列" : "已開始追蹤系列，新書會自動加入想買");
+    toast(saved?.warning || (series.is_following ? "已停止追蹤系列，既有訂選與藏書保留" : "已開始追蹤系列，新書會自動加入想買"));
     await refreshCurrentView();
   } catch (error) { toast(error.message, true); }
 }
@@ -833,11 +879,11 @@ async function openSeriesByValues(publisher, title, mediaType) {
     </div>`;
     const saveSeriesTracking = async following => {
       try {
-        await api("/api/series/follow", {method:"POST",body:JSON.stringify({
-          publisher:series.publisher_code,series_title:series.series_title,media_type:series.media_type,
+        const saved = await api("/api/series/follow", {method:"POST",body:JSON.stringify({
+          publisher:series.publisher_code,series_title:series.series_title,series_key:series.series_key,media_type:series.media_type,
           following,scope:$("#seriesFollowScope").value,
         })});
-        toast(following ? "系列追蹤已儲存（不覆蓋既有訂選，已收藏書籍略過）" : "已停止系列追蹤，既有訂選與藏書保留");
+        toast(saved?.warning || (following ? "系列追蹤已儲存（不覆蓋既有訂選，已收藏書籍略過）" : "已停止系列追蹤，既有訂選與藏書保留"));
         $("#seriesDialog").close();
         await refreshCurrentView();
       } catch(error) {toast(error.message,true);}
@@ -1224,13 +1270,22 @@ function clearFilters(reload = true) {
 }
 
 const viewFilterIds = ["searchInput", "typeFilter", "contentFilter", "statusFilter", "editionFilter", "sortFilter", "wishlistStateFilter", "ownedFormatFilter", "dateFromFilter", "dateToFilter"];
+function parseRoute(raw = "") {
+  const value = String(raw || "").replace(/^#/, "");
+  if (value === "series/followed") return {view: "series", seriesFilter: "followed", hash: "#series/followed"};
+  const view = value || "home";
+  return {view, seriesFilter: view === "series" ? "all" : null, hash: `#${view}`};
+}
+function snapshotKey(view = state.view, seriesFilter = state.seriesFilter) {
+  return view === "series" && seriesFilter === "followed" ? "series/followed" : view;
+}
 function saveViewSnapshot() {
-  viewSnapshots.set(state.view, {scope:cacheScope(), values:Object.fromEntries(viewFilterIds.map(id => [id, $(`#${id}`).value])),
+  viewSnapshots.set(snapshotKey(), {scope:cacheScope(), values:Object.fromEntries(viewFilterIds.map(id => [id, $(`#${id}`).value])),
     publishers:state.selectedPublishers === null ? null : [...state.selectedPublishers], missing:state.missingFilter,
     offset:state.offset, seriesOffset:state.seriesOffset, scroll:window.scrollY || 0});
 }
-function restoreViewSnapshot(view) {
-  const saved = viewSnapshots.get(view);
+function restoreViewSnapshot(view, seriesFilter = state.seriesFilter) {
+  const saved = viewSnapshots.get(snapshotKey(view, seriesFilter));
   const snapshot = saved?.scope === cacheScope() ? saved : null;
   for (const id of viewFilterIds) $(`#${id}`).value = snapshot?.values[id] || "";
   state.selectedPublishers = snapshot?.publishers === null || !snapshot ? null : [...snapshot.publishers];
@@ -1248,22 +1303,27 @@ async function refreshCurrentView() {
     quality:loadQuality, preferences:loadPreferences, sources:loadPublishers};
   await Promise.all([loaders[view]?.(), ...(view === "home" ? [] : [loadStats()])]);
 }
-async function switchView(view, replace = false, overrides = null) {
+async function switchView(target, replace = false, overrides = null) {
   const availableViews = ["home", "library", "wishlist", "collection", "series", "upcoming", "recommendations", "notifications", "preferences", "quality", "sources"];
-  if (!availableViews.includes(view)) view = "home";
-  if (!state.user?.is_admin && ["quality", "sources"].includes(view)) view = "home";
+  const route = parseRoute(target);
+  let view = route.view;
+  let seriesFilter = route.seriesFilter;
+  if (!availableViews.includes(view)) { view = "home"; seriesFilter = null; }
+  if (!state.user?.is_admin && ["quality", "sources"].includes(view)) { view = "home"; seriesFilter = null; }
   clearTimeout(searchTimer);
   if (state.ready) saveViewSnapshot();
   state.view = view;
+  if (view === "series") state.seriesFilter = overrides?.seriesFilter || seriesFilter || "all";
   const navigation = ++navigationGeneration;
-  let scroll = restoreViewSnapshot(view);
+  let scroll = restoreViewSnapshot(view, state.seriesFilter);
   if (overrides) {
     clearFilters(false);
     $("#searchInput").value = overrides.search || "";
     state.missingFilter = overrides.missing || "";
     state.offset = 0; state.seriesOffset = 0; scroll = 0;
   }
-  if (location.hash !== `#${view}`) history[replace ? "replaceState" : "pushState"](null, "", `#${view}`);
+  const targetHash = view === "series" && state.seriesFilter === "followed" ? "#series/followed" : `#${view}`;
+  if (location.hash !== targetHash) history[replace ? "replaceState" : "pushState"](null, "", targetHash);
   $$(".nav-item").forEach(item => {
     item.classList.toggle("active", item.dataset.view === view);
     item.setAttribute("aria-current", item.dataset.view === view ? "page" : "false");
@@ -1275,6 +1335,7 @@ async function switchView(view, replace = false, overrides = null) {
   $("#catalogFilterBar").classList.toggle("hidden", !libraryMode && view !== "series");
   $("#publisherFilter").open = false;
   $(`#${libraryMode ? "library" : view}View`).classList.remove("hidden");
+  if (view === "series") renderSeriesFilterTabs();
   const titles = {
     home: ["YOUR READING SPACE", "我的書架首頁"],
     library: ["ALL CATALOG", "書目查詢"], wishlist: ["WISHLIST", "已訂選清單"],
@@ -1361,6 +1422,9 @@ $("#nextPage").addEventListener("click", () => {
   if (state.offset + state.pageSize < state.totalBooks) state.offset += state.pageSize;
   loadBooks().then(() => window.scrollTo({top: 0, behavior: "smooth"})).catch(error => toast(error.message, true));
 });
+$("#seriesFilterAll").addEventListener("click", () => setSeriesFilter("all"));
+$("#seriesFilterFollowed").addEventListener("click", () => setSeriesFilter("followed"));
+$("#seriesEmptyShowAll").addEventListener("click", () => setSeriesFilter("all"));
 $("#previousSeriesPage").addEventListener("click", () => {
   state.seriesOffset = Math.max(0, state.seriesOffset - state.seriesPageSize);
   loadSeries().then(() => window.scrollTo({top: 0, behavior: "smooth"})).catch(error => toast(error.message, true));

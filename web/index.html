@@ -95,7 +95,7 @@
           <div class="home-counts" aria-label="個人書架摘要">
             <a href="#wishlist"><span class="stat-icon coral" aria-hidden="true">♡</span><span><small>已訂選</small><strong id="homeWishlist">—</strong></span><b aria-hidden="true">↗</b></a>
             <a href="#collection"><span class="stat-icon mint" aria-hidden="true">✓</span><span><small>我的藏書</small><strong id="homeCollection">—</strong></span><b aria-hidden="true">↗</b></a>
-            <a href="#series"><span class="stat-icon violet" aria-hidden="true">▤</span><span><small>追蹤系列</small><strong id="homeFollowed">—</strong></span><b aria-hidden="true">↗</b></a>
+            <a href="#series/followed" id="homeFollowedLink"><span class="stat-icon violet" aria-hidden="true">▤</span><span><small>追蹤系列</small><strong id="homeFollowed">—</strong></span><b aria-hidden="true">↗</b></a>
           </div>
           <div class="home-section-title"><h2>快速前往</h2><a href="#preferences">瀏覽偏好 ↗</a></div>
           <div class="home-shortcuts">
@@ -200,11 +200,23 @@
         </section>
 
         <section class="content-card view-section hidden" id="seriesView">
-          <div class="section-heading">
-            <div><h2>系列與版本</h2></div>
+          <div class="section-heading series-heading">
+            <div class="series-heading-controls">
+              <h2>系列與版本</h2>
+              <div class="series-filter-tabs" role="group" aria-label="系列顯示範圍">
+                <button class="series-tab active" id="seriesFilterAll" type="button" data-series-filter="all" aria-pressed="true">全部</button>
+                <button class="series-tab" id="seriesFilterFollowed" type="button" data-series-filter="followed" aria-pressed="false">已追蹤</button>
+              </div>
+            </div>
             <p id="seriesCount">讀取中…</p>
           </div>
           <div class="series-grid" id="seriesGrid"></div>
+          <div class="empty hidden" id="seriesEmpty">
+            <span aria-hidden="true">▤</span>
+            <h2 id="seriesEmptyTitle">目前沒有符合的系列</h2>
+            <p id="seriesEmptyText">試著調整搜尋或出版社條件。</p>
+            <button class="secondary hidden" id="seriesEmptyShowAll" type="button">查看全部系列</button>
+          </div>
           <div class="pagination hidden" id="seriesPagination">
             <button class="secondary" id="previousSeriesPage">← 上一頁</button>
             <span id="seriesPageIndicator">第 1 頁</span>

@@ -1154,6 +1154,10 @@ def list_series(
     limit: int = 100,
     offset: int = 0,
 ) -> dict[str, Any]:
+    raw_followed = filters.get("followed", "")
+    if raw_followed not in {"", "0", "1"}:
+        raise ValueError("無效的追蹤篩選")
+    followed_only = raw_followed == "1"
     where = ["b.series_key IS NOT NULL", "b.series_key <> ''"]
     values: list[Any] = []
     if filters.get("q"):
@@ -1163,15 +1167,21 @@ def list_series(
     from .filters import add_publisher_filter
     add_publisher_filter(filters, where, values)
     clause = " AND ".join(where)
+    follow_join = (
+        "JOIN followed_series fs ON fs.user_id = %s AND fs.publisher_id = b.publisher_id "
+        "AND fs.normalized_series = b.series_key AND fs.media_type = b.media_type "
+    )
     with transaction() as connection:
         with connection.cursor() as cursor:
+            count_values = [user_id, *values] if followed_only else values
             cursor.execute(
                 "SELECT COUNT(*) AS total FROM ("
                 "SELECT b.publisher_id, b.series_key, b.media_type "
                 "FROM books b JOIN publishers p ON p.id = b.publisher_id "
+                f"{follow_join if followed_only else ''}"
                 f"WHERE {clause} GROUP BY b.publisher_id, b.series_key, b.media_type"
                 ") grouped_series",
-                values,
+                count_values,
             )
             total = int(cursor.fetchone()["total"])
             cursor.execute(
@@ -1186,15 +1196,16 @@ def list_series(
                 "SUM(b.release_status = 'scheduled') AS scheduled_count, "
                 "SUM(c.book_id IS NOT NULL) AS owned_count, "
                 "MAX(fs.normalized_series IS NOT NULL) AS is_following, "
+                "COALESCE(MAX(fs.follow_scope), '') AS follow_scope, "
                 "SUBSTRING_INDEX(GROUP_CONCAT(b.cover_url ORDER BY b.release_date DESC "
                 "SEPARATOR '\\n'), '\\n', 1) AS cover_url "
                 "FROM books b JOIN publishers p ON p.id = b.publisher_id "
                 "LEFT JOIN collection_items c ON c.book_id = b.id AND c.user_id = %s "
-                "LEFT JOIN followed_series fs ON fs.user_id = %s AND fs.publisher_id = b.publisher_id "
-                "AND fs.normalized_series = b.series_key AND fs.media_type = b.media_type "
+                f"{follow_join if followed_only else 'LEFT ' + follow_join}"
                 f"WHERE {clause} GROUP BY b.publisher_id, p.id, p.code, p.name, "
                 "b.series_key, b.media_type "
-                "ORDER BY MAX(b.release_date) DESC, MIN(b.series_title) LIMIT %s OFFSET %s",
+                "ORDER BY MAX(b.release_date) DESC, MIN(b.series_title), p.code, b.media_type "
+                "LIMIT %s OFFSET %s",
                 [user_id, user_id, *values, min(max(limit, 1), 200), max(offset, 0)],
             )
             items = [serialize_row(row) for row in cursor.fetchall()]

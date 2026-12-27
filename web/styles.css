@@ -323,6 +323,13 @@ dialog::backdrop { background: rgba(32,29,34,.56); backdrop-filter: blur(3px); }
 .detail-related-info p { height: 30px; margin-bottom: 5px; display: -webkit-box; overflow: hidden; color: var(--muted); font-size: 9px; line-height: 1.55; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 .related-want { padding-left: 0; color: var(--coral-dark); font-weight: 800; }
 
+.series-heading { flex-wrap: wrap; }
+.series-heading-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; }
+.series-filter-tabs { display: inline-flex; padding: 3px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); gap: 3px; }
+.series-tab { border: 0; border-radius: 7px; padding: 6px 14px; color: var(--muted); background: transparent; font-size: 12px; font-weight: 700; transition: .15s ease; }
+.series-tab:hover { color: var(--ink); }
+.series-tab.active { color: #fff; background: var(--coral); box-shadow: 0 4px 12px rgba(233,120,97,.22); }
+.series-tab:focus-visible { outline: 2px solid var(--coral); outline-offset: 2px; }
 .series-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(310px, 1fr)); gap: 14px; padding: 22px; }
 .series-card { display: grid; grid-template-columns: 92px 1fr; min-width: 0; overflow: hidden; border: 1px solid var(--line); border-radius: 12px; background: #fff; cursor: pointer; transition: transform .15s ease, box-shadow .15s ease; }
 .series-card:hover { transform: translateY(-2px); box-shadow: 0 12px 26px rgba(65,54,44,.09); }
@@ -332,7 +339,9 @@ dialog::backdrop { background: rgba(32,29,34,.56); backdrop-filter: blur(3px); }
 .series-info > p { margin-bottom: 5px; color: var(--muted); font-size: 10px; }
 .series-info h3 { margin-bottom: 9px; overflow: hidden; font-size: 14px; line-height: 1.45; text-overflow: ellipsis; white-space: nowrap; }
 .series-stats { display: flex; flex-wrap: wrap; gap: 6px 10px; color: var(--muted); font-size: 10px; }
-.follow-button { margin-top: 12px; padding: 6px 9px; border: 1px solid var(--line); border-radius: 7px; color: var(--coral-dark); background: #fff; font-size: 10px; font-weight: 800; }
+.series-actions { margin-top: 12px; display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
+.follow-scope-chip { padding: 5px 8px; border-radius: 7px; color: #5b4d78; background: #efeaf7; font-size: 10px; font-weight: 700; }
+.follow-button { padding: 6px 9px; border: 1px solid var(--line); border-radius: 7px; color: var(--coral-dark); background: #fff; font-size: 10px; font-weight: 800; }
 .follow-button.following { color: #477866; background: #e6f1ed; }
 .series-detail { padding: 38px 34px 34px; }
 .series-detail h2 { font-family: Georgia, "Noto Serif TC", serif; font-size: 27px; font-weight: 500; }
