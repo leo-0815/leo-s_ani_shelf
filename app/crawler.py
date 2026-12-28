@@ -138,8 +138,13 @@ def _run_job(
         codes = list(source_codes) if source_codes is not None else (
             list(SOURCES) if source_code == "all" else [source_code]
         )
+        from .sources.chingwin_cloud_access import ChingwinCloudPaused, cloud_access_for, paused_reason
         for code in codes:
-            source = SOURCES[code]()
+            if code == "chingwin" and mode == "incremental" and cloud_access_for("https://www.ching-win.com.tw"):
+                from .sources.chingwin_cloud import CloudChingWinSource
+                source = CloudChingWinSource()
+            else:
+                source = SOURCES[code]()
             if mode == "incremental" and code != "egmanga":
                 from .recent_recheck import attach_failure_recorder
                 attach_failure_recorder(source)
@@ -234,6 +239,14 @@ def _run_job(
                         f"大型回填：{source.name} 完成，發現 {source_discovered} 筆新資料",
                         flush=True,
                     )
+            except ChingwinCloudPaused as exc:
+                errors = getattr(source, "errors", [])
+                totals["errors"] += len(errors)
+                messages.extend(f"{source.name} 下載失敗：{error}" for error in errors[-3:])
+                message = str(exc)
+                messages.append(message)
+                _mark_source(code, message)
+                print(message, flush=True)
             except Exception as exc:
                 totals["errors"] += 1
                 message = f"{source.name}：{exc}"
@@ -242,7 +255,7 @@ def _run_job(
                 if mode == "backfill":
                     print(f"大型回填：{message}", flush=True)
             finally:
-                if mode == "incremental":
+                if mode == "incremental" and not paused_reason(code):
                     _refresh_known_releases(source, totals, messages)
         status = "completed" if totals["errors"] == 0 else "partial"
         _finish_job(job_id, status, totals, "\n".join(messages[-10:]))
@@ -265,6 +278,10 @@ def _refresh_known_releases(source: Any, totals: dict[str, int], messages: list[
         if result["errors"]:
             messages.extend(result["errors"][-3:])
             _mark_source(source.code, "\n".join(result["errors"][-3:]))
+        if result.get("access_paused"):
+            messages.append(result["access_paused"])
+            _mark_source(source.code, result["access_paused"])
+            print(result["access_paused"], flush=True)
     except Exception as exc:
         totals["errors"] += 1
         messages.append(f"{source.name} 日期回查失敗：{exc}")

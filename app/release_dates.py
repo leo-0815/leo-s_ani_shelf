@@ -250,6 +250,7 @@ def _non_book_or_closed_reason(code: str, exc: Exception) -> str | None:
 
 def refresh_source(source: Any, limit: int = DEFAULT_LIMIT) -> dict:
     from .repository import upsert_book
+    from .sources.chingwin_cloud_access import ChingwinCloudPaused
     from .sources.common import RateLimiter, fetch_html
     stats = {"checked": 0, "updated": 0, "unconfirmed": 0, "errors": []}
     if source.code not in SOURCES:
@@ -275,6 +276,9 @@ def refresh_source(source: Any, limit: int = DEFAULT_LIMIT) -> dict:
         except PublicationDateMissing as exc:
             stats["unconfirmed"] += 1
             record_attempt(row["id"], now, now + timedelta(days=1), str(exc))
+        except ChingwinCloudPaused as exc:
+            stats["access_paused"] = str(exc)
+            break
         except Exception as exc:
             exclusion = _non_book_or_closed_reason(source.code, exc)
             if exclusion:
