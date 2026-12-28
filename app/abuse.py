@@ -1,7 +1,7 @@
 """Process-local, bounded guards. No database or external cache per request."""
 from __future__ import annotations
 
-from collections import deque
+from collections import OrderedDict, deque
 from hashlib import sha256
 from math import ceil
 from threading import Lock
@@ -19,33 +19,86 @@ class SlidingWindow:
     def __init__(self, clock=monotonic, capacity: int = 4096):
         self.clock = clock
         self.capacity = capacity
-        self.entries: dict[str, deque[float]] = {}
+        self.entries: dict[str, deque[tuple[float, object | None]]] = {}
         self.lock = Lock()
         self.last_cleanup = float("-inf")
 
     def check(self, key: str, limit: int = 20, seconds: int = 60) -> int:
         """Return zero when allowed, otherwise seconds until retry; atomic."""
-        now = self.clock()
+        return self._check(key, limit, seconds, None)
+
+    def reserve(self, key: str, limit: int = 20, seconds: int = 60) -> tuple[int, object | None]:
+        """Take a provisional slot that may be released after authentication."""
+        ticket = object()
+        retry = self._check(key, limit, seconds, ticket)
+        return retry, None if retry else ticket
+
+    def release(self, key: str, ticket: object) -> None:
         with self.lock:
+            queue = self.entries.get(key)
+            if not queue:
+                return
+            for index, (_, receipt) in enumerate(queue):
+                if receipt is ticket:
+                    del queue[index]
+                    if not queue:
+                        self.entries.pop(key, None)
+                    break
+
+    def _check(self, key: str, limit: int, seconds: int, ticket: object | None) -> int:
+        with self.lock:
+            now = self.clock()
             if now - self.last_cleanup >= 1:
                 # All windows are <= 60 seconds. Never evict active keys to admit
                 # attacker-controlled identities (that would reset their quota).
-                self.entries = {k: v for k, v in self.entries.items() if v and v[-1] > now - 60}
+                self.entries = {k: v for k, v in self.entries.items() if v and v[-1][0] > now - 60}
                 self.last_cleanup = now
             queue = self.entries.get(key)
             if queue is None:
                 if len(self.entries) >= self.capacity:
                     return 60
                 queue = self.entries[key] = deque()
-            while queue and queue[0] <= now - seconds:
+            while queue and queue[0][0] <= now - seconds:
                 queue.popleft()
             if len(queue) >= limit:
-                return max(1, ceil(queue[0] + seconds - now))
-            queue.append(now)
+                return max(1, ceil(queue[0][0] + seconds - now))
+            queue.append((now, ticket))
             return 0
 
 
+class ReadSessionHints:
+    """Bounded, short-lived precheck hints. Never an authentication cache."""
+
+    def __init__(self, clock=monotonic, capacity: int = 128, ttl: int = 60):
+        self.clock, self.capacity, self.ttl = clock, capacity, ttl
+        self.lock = Lock()
+        self.entries: OrderedDict[str, tuple[int, float]] = OrderedDict()
+
+    def known(self, session_hash: str, allowlist: frozenset[int]) -> bool:
+        with self.lock:
+            hint = self.entries.get(session_hash)
+            if hint is None:
+                return False
+            user_id, expires = hint
+            if expires <= self.clock() or user_id not in allowlist:
+                self.entries.pop(session_hash, None)
+                return False
+            return True
+
+    def remember(self, session_hash: str, user_id: int) -> None:
+        with self.lock:
+            self.entries[session_hash] = (user_id, self.clock() + self.ttl)
+            self.entries.move_to_end(session_hash)
+            if len(self.entries) > self.capacity:
+                self.entries.popitem(last=False)
+
+    def forget(self, session_hash: str) -> None:
+        with self.lock:
+            self.entries.pop(session_hash, None)
+
+
 LIMITER = SlidingWindow()
+READ_SESSION_HINTS = ReadSessionHints()
 
 
 def category(path: str, method: str) -> str:

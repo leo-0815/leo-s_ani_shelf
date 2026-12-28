@@ -38,6 +38,21 @@ def load_dotenv(path: Path | None = None) -> None:
         os.environ.setdefault(key, value)
 
 
+def read_allowlist_user_ids() -> frozenset[int]:
+    """Explicit positive database IDs only; a malformed list leaves limits on."""
+    load_dotenv()
+    raw = os.getenv("ANISHELF_READ_ALLOWLIST_USER_IDS", "").strip()
+    if not raw or len(raw) > 672:
+        return frozenset()
+    ids = [value.strip() for value in raw.split(",")]
+    if len(ids) > 32 or any(
+        not value.isascii() or not value.isdecimal() or not 1 <= len(value) <= 20
+        or not 0 < int(value) < 2**64 for value in ids
+    ):
+        return frozenset()
+    return frozenset(map(int, ids))
+
+
 @dataclass(frozen=True)
 class Settings:
     db_host: str

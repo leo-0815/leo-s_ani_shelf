@@ -4,10 +4,20 @@ import os
 import unittest
 from unittest.mock import patch
 
-from app.config import get_settings
+from app.config import get_settings, read_allowlist_user_ids
 
 
 class ConfigTests(unittest.TestCase):
+    def test_read_allowlist_defaults_off_and_rejects_the_entire_malformed_value(self) -> None:
+        key = "ANISHELF_READ_ALLOWLIST_USER_IDS"
+        with patch("app.config.load_dotenv"), patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(read_allowlist_user_ids(), frozenset())
+            for raw in ("", "*", "0", "7,-2", "7,admin", "7,", "７", str(2**64), ",".join(["7"] * 33)):
+                with self.subTest(raw=raw), patch.dict(os.environ, {key: raw}):
+                    self.assertEqual(read_allowlist_user_ids(), frozenset())
+            with patch.dict(os.environ, {key: "7, 9,7"}):
+                self.assertEqual(read_allowlist_user_ids(), frozenset({7, 9}))
+
     def test_local_defaults_keep_existing_behavior(self) -> None:
         with patch("app.config.load_dotenv"), patch.dict(os.environ, {}, clear=True):
             settings = get_settings()

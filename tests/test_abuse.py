@@ -9,13 +9,35 @@ from threading import Thread
 from unittest.mock import MagicMock, patch
 from urllib.parse import urlparse
 
-from app.abuse import RequestError, SlidingWindow, category, csv_cell, session_identity, validate_query
+from app.abuse import ReadSessionHints, RequestError, SlidingWindow, category, csv_cell, session_identity, validate_query
 from app.auth import SESSION_COOKIE
 from app.server import Handler
 from app.resource_guards import ResourceGuard
 
 
 class LimiterTests(unittest.TestCase):
+    def test_reservation_release_removes_only_its_own_slot_even_at_same_time(self):
+        limiter = SlidingWindow(clock=lambda: 0)
+        self.assertEqual(limiter.check("shared", 2), 0)
+        retry, ticket = limiter.reserve("shared", 2)
+        self.assertEqual(retry, 0)
+        self.assertEqual(limiter.check("shared", 2), 60)
+        limiter.release("shared", ticket)
+        self.assertEqual(limiter.check("shared", 2), 0)
+        limiter.release("shared", ticket)
+        self.assertEqual(limiter.check("shared", 2), 60)
+
+    def test_read_session_hints_are_bounded_expiring_and_check_current_allowlist(self):
+        now = [0]
+        hints = ReadSessionHints(clock=lambda: now[0], capacity=2, ttl=60)
+        for key in ("a", "b", "c"):
+            hints.remember(key, 7)
+        self.assertFalse(hints.known("a", frozenset({7})))
+        self.assertTrue(hints.known("b", frozenset({7})))
+        self.assertFalse(hints.known("b", frozenset({8})))
+        now[0] = 60
+        self.assertFalse(hints.known("c", frozenset({7})))
+
     def test_sliding_window_and_denied_requests_do_not_extend_wait(self):
         now = [0.0]
         limiter = SlidingWindow(clock=lambda: now[0])
