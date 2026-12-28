@@ -12,6 +12,8 @@ from datetime import date
 from html.parser import HTMLParser
 from typing import Iterable
 
+from .chingwin_cloud_access import STOP_HTTP, ChingwinCloudPaused, cloud_access_for, verify_response
+
 
 USER_AGENT = "AniShelf/0.1 (personal release catalog; respectful low-rate fetcher)"
 MAX_RESPONSE_BYTES = 6 * 1024 * 1024
@@ -41,6 +43,9 @@ def _fetch_payload(
     accept: str = "*/*",
 ) -> tuple[bytes, str]:
     url = _normalized_url(url)
+    cloud = cloud_access_for(url)
+    if cloud is not None:
+        cloud.require_open()
     request = urllib.request.Request(
         url,
         headers={
@@ -59,8 +64,13 @@ def _fetch_payload(
                     payload = gzip.decompress(payload)
                 if len(payload) > MAX_RESPONSE_BYTES:
                     raise ValueError("來源頁面解壓後超過 6 MB 安全上限")
+                if cloud is not None:
+                    verify_response(cloud, response.headers, payload)
                 return payload, response.headers.get_content_charset() or "utf-8"
         except urllib.error.HTTPError as exc:
+            if cloud is not None and (exc.code in STOP_HTTP or
+                    exc.headers and exc.headers.get("cf-mitigated", "").strip().lower() == "challenge"):
+                cloud.pause(f"青文拒絕或限制雲端讀取（HTTP {exc.code}），停止本輪青文雲端請求")
             last_error = exc
             if exc.code not in RETRYABLE_HTTP_STATUS or attempt + 1 >= attempts:
                 raise RuntimeError(f"HTTP {exc.code}: {url}") from exc
@@ -105,6 +115,8 @@ def polite_pause(seconds: float = 0.6) -> None:
 
 def product_failure(source, url: str, error: Exception, *, seed=None, hint=None) -> None:
     """Optional scheduled-run hook; historical/local parsers need no queue DB."""
+    if isinstance(error, ChingwinCloudPaused):
+        return  # A publisher-wide block is not a bad individual product URL.
     recorder = getattr(source, "record_product_failure", None)
     if recorder:
         recorder(url, str(error), seed, hint)

@@ -123,6 +123,7 @@ def save_result(book_id: int, rating: str, raw: str | None, error: str | None = 
 
 
 def check_book(row: dict, *, dry_run: bool = False) -> tuple[str, str | None, str | None, bool]:
+    from .sources.chingwin_cloud_access import ChingwinCloudPaused
     observed_at = datetime.utcnow().replace(microsecond=0)
     code = row.get("publisher_code", "chingwin")
     url = row["source_url"].replace("http://", "https://", 1)
@@ -139,6 +140,8 @@ def check_book(row: dict, *, dry_run: bool = False) -> tuple[str, str | None, st
         rating, raw = parse_rating(code, url, markup,
                                    row["source_key"], row.get("isbn"))
         bl_category = parse_bl_category(code, url, markup, row["source_key"])
+    except ChingwinCloudPaused:
+        raise
     except Exception as exc:
         error = str(exc)
         if code == "tohan" and not dry_run:

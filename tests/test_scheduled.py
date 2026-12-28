@@ -57,8 +57,8 @@ class ScheduledSourceTests(unittest.TestCase):
             stack.enter_context(patch.object(scheduled,"run_incremental_sources",return_value=1))
             stack.enter_context(patch.object(scheduled,"get_job",return_value={"id":1,"status":"completed"}))
             stack.enter_context(patch.object(scheduled,"crawl_status_event",return_value=None))
-            stack.enter_context(patch.object(scheduled,"refresh_recent_ratings",side_effect=lambda: order.append("rating") or {}))
-            stack.enter_context(patch.object(scheduled,"run_recent_rechecks",side_effect=lambda: order.append("recent") or {}))
+            stack.enter_context(patch.object(scheduled,"refresh_recent_ratings",side_effect=lambda **kw: order.append("rating") or {}))
+            stack.enter_context(patch.object(scheduled,"run_recent_rechecks",side_effect=lambda **kw: order.append("recent") or {}))
             stack.enter_context(patch.object(scheduled,"deliver_email_notifications",side_effect=lambda **kw: order.append("email") or {}))
             stack.enter_context(patch.object(scheduled,"deliver_notifications",side_effect=lambda **kw: order.append("discord") or {}))
             scheduled.main()
@@ -75,6 +75,49 @@ class ScheduledSourceTests(unittest.TestCase):
         self.assertNotIn("chingwin", SCHEDULED_SOURCES)
         self.assertCountEqual(recent_recheck.SOURCES, SCHEDULED_SOURCES)
         self.assertCountEqual(rating_refresh.SCHEDULED_RATING_SOURCES, SCHEDULED_SOURCES)
+
+    def test_chingwin_cloud_flag_and_source_pause(self):
+        from contextlib import ExitStack, redirect_stdout
+        from io import StringIO
+        import json
+        import os
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from app import scheduled
+        from app.sources.chingwin_cloud_access import cloud_access_for, ChingwinCloudPaused
+
+        for flag, blocked in (("false", False), ("true", False), ("true", True)):
+            with self.subTest(flag=flag, blocked=blocked), ExitStack() as stack:
+                def update(sources):
+                    if blocked:
+                        access = cloud_access_for("https://www.ching-win.com.tw")
+                        with self.assertRaises(ChingwinCloudPaused):
+                            access.pause("403")
+                    return 1
+
+                stack.enter_context(patch.dict(os.environ, {scheduled.CHINGWIN_AUTO_UPDATE: flag}))
+                ensure = stack.enter_context(patch.object(scheduled, "ensure_schema"))
+                results = {
+                    "get_settings": SimpleNamespace(public_url="", discord_webhook_url="", notification_lead_days=[]),
+                    "get_job": {"id": 1, "status": "completed"},
+                    "deliver_email_notifications": {}, "deliver_notifications": {},
+                    "refresh_recent_ratings": {}, "run_recent_rechecks": {},
+                }
+                mocks = {name: stack.enter_context(patch.object(scheduled, name, return_value=result))
+                         for name, result in results.items()}
+                update_mock = stack.enter_context(patch.object(scheduled, "run_incremental_sources", side_effect=update))
+                stdout = stack.enter_context(redirect_stdout(StringIO()))
+
+                scheduled.main()
+
+                expected = ("tohan", "chingwin", "kadokawa", "tongli", "spp") if flag == "true" else SCHEDULED_SOURCES
+                update_mock.assert_called_once_with(expected)
+                for name in ("refresh_recent_ratings", "run_recent_rechecks"):
+                    mocks[name].assert_called_once_with(sources=SCHEDULED_SOURCES if blocked else expected)
+                ensure.assert_called_once()
+                status = "paused" if blocked else "enabled" if flag == "true" else "off"
+                self.assertEqual(json.loads(stdout.getvalue())["chingwin_cloud"]["status"], status)
+                self.assertEqual(mocks["deliver_notifications"].call_args.kwargs["extra_events"], [])
 
 
 if __name__ == "__main__":

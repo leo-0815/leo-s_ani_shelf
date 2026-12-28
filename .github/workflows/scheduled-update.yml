@@ -16,6 +16,7 @@ on:
           - tohan
           - spp
           - tohan_audit
+          - chingwin_probe
       test_recent_recheck_only:
         description: Run bounded recent-window sweep/retries only, without notifications
         required: false
@@ -51,16 +52,31 @@ permissions:
   contents: read
 
 concurrency:
-  group: anishelf-scheduled-update
+  group: ${{ inputs.test_publisher_only == 'chingwin_probe' && 'anishelf-chingwin-probe' || 'anishelf-scheduled-update' }}
   cancel-in-progress: false
 
 jobs:
+  chingwin-public-probe:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.test_publisher_only == 'chingwin_probe' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install --disable-pip-version-check -r requirements.txt
+      - run: python -m app.sources.chingwin_cloud
+
   update-and-notify:
+    if: ${{ github.event_name == 'schedule' || inputs.test_publisher_only != 'chingwin_probe' }}
     runs-on: ubuntu-latest
     timeout-minutes: 180
     env:
       ANISHELF_CLOUD_MODE: "true"
       ANISHELF_AUTO_UPDATE: "false"
+      ANISHELF_CHINGWIN_AUTO_UPDATE: ${{ vars.ANISHELF_CHINGWIN_AUTO_UPDATE || 'true' }}
       ANISHELF_DB_SSL_MODE: verify_identity
       ANISHELF_DB_HOST: ${{ secrets.ANISHELF_DB_HOST }}
       ANISHELF_DB_PORT: ${{ secrets.ANISHELF_DB_PORT }}

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timedelta
 
 from .config import get_settings
@@ -8,6 +9,7 @@ from .crawler import get_job, run_incremental_sources
 from .db import ensure_schema
 from .rating_refresh import refresh_recent_ratings
 from .recent_recheck import recheck_failure_summary, run_recent_rechecks
+from .sources.chingwin_cloud_access import cloud_access
 from .notifications import (
     NotificationError,
     crawl_status_event,
@@ -17,25 +19,37 @@ from .notifications import (
 )
 
 
-# Chingwin is updated manually via local catalog sync because its site blocks cloud runners.
 SCHEDULED_SOURCES = ("tohan", "kadokawa", "tongli", "spp")
+CHINGWIN_AUTO_UPDATE = "ANISHELF_CHINGWIN_AUTO_UPDATE"
+
+
+def scheduled_sources() -> tuple[str, ...]:
+    if os.getenv(CHINGWIN_AUTO_UPDATE, "").strip().lower() == "true":
+        return ("tohan", "chingwin", "kadokawa", "tongli", "spp")
+    return SCHEDULED_SOURCES
 
 
 def main() -> None:
     settings = get_settings()
     ensure_schema()
     started_at = datetime.utcnow() - timedelta(minutes=1)
-    job_id = run_incremental_sources(SCHEDULED_SOURCES)
-    job = get_job(job_id) or {"id": job_id, "status": "failed", "message": "找不到更新結果"}
-    try:
-        rating_result = refresh_recent_ratings()
-    except Exception as exc:
-        # Preserve notifications if the independent grading pass fails.
-        rating_result = {"error": str(exc)}
-    try:
-        recent_result = run_recent_rechecks()
-    except Exception as exc:
-        recent_result = {"error": str(exc) or type(exc).__name__}
+    sources = scheduled_sources()
+    with cloud_access() as access:
+        job_id = run_incremental_sources(sources)
+        job = get_job(job_id) or {"id": job_id, "status": "failed", "message": "找不到更新結果"}
+        try:
+            rating_result = refresh_recent_ratings(sources=SCHEDULED_SOURCES if access.reason else sources)
+        except Exception as exc:
+            # Preserve notifications if the independent grading pass fails.
+            rating_result = {"error": str(exc)}
+        try:
+            recent_result = run_recent_rechecks(sources=SCHEDULED_SOURCES if access.reason else sources)
+        except Exception as exc:
+            recent_result = {"error": str(exc) or type(exc).__name__}
+    chingwin_status = {"status": "off"}
+    if "chingwin" in sources:
+        chingwin_status = ({"status": "paused", "reason": access.reason}
+                           if access.reason else {"status": "enabled"})
     email_failure = None
     try:
         email_result = deliver_email_notifications(
@@ -67,7 +81,7 @@ def main() -> None:
     print(
         json.dumps(
             {"job": job, "rating_refresh": rating_result, "recent_recheck": recent_result,
-             "discord": discord_result, "email": email_result},
+             "discord": discord_result, "email": email_result, "chingwin_cloud": chingwin_status},
             ensure_ascii=False,
             default=str,
             indent=2,

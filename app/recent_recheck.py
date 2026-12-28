@@ -448,17 +448,20 @@ def backlog(code: str, now: datetime | None = None) -> dict:
             "oldest_days": max(0, (now - oldest).days) if oldest else 0}
 
 
-def run_recent_rechecks(*, scan: bool = True) -> dict:
+def run_recent_rechecks(*, scan: bool = True, sources: tuple[str, ...] | None = None) -> dict:
     from .crawler import SOURCES as CLASSES
     from .repository import upsert_book
+    from .sources.chingwin_cloud_access import ChingwinCloudPaused, paused_reason
     results = {}
-    for code in SOURCES:
+    for code in SOURCES if sources is None else sources:
+        if paused_reason(code):
+            continue
         source = CLASSES[code]()
         result = {"scan": "not_due", "checked": 0, "inserted": 0, "updated": 0, "ignored": 0, "errors": []}
         deadline = time.monotonic() + SOURCE_SECONDS
 
         def drain():
-            while time.monotonic() < deadline:
+            while not paused_reason(code) and time.monotonic() < deadline:
                 row = claim_product(code, datetime.utcnow())
                 if not row:
                     break
@@ -472,6 +475,10 @@ def run_recent_rechecks(*, scan: bool = True) -> dict:
                     else:
                         result["ignored"] += 1
                     finish_product(row, ignored=record is None)
+                except ChingwinCloudPaused as exc:
+                    finish_product(row, error=str(exc))
+                    result.update(scan="access_paused", advisory=str(exc))
+                    break
                 except Exception as exc:
                     finish_product(row, error=str(exc))
                     if is_terminal_product_error(code, str(exc)):
@@ -481,12 +488,15 @@ def run_recent_rechecks(*, scan: bool = True) -> dict:
 
         # Existing retries get priority: a slow listing scan cannot starve them.
         drain()
-        if scan and time.monotonic() < deadline and claim_scan(code, datetime.utcnow()):
+        if scan and not paused_reason(code) and time.monotonic() < deadline and claim_scan(code, datetime.utcnow()):
             progress = {"pages": 0, "queued": 0}
             try:
                 scan_recent(source, deadline=deadline, progress=progress)
                 result.update(progress, scan="completed")
                 finish_scan(code, datetime.utcnow(), progress["pages"], progress["queued"], None)
+            except ChingwinCloudPaused as exc:
+                result.update(progress, scan="access_paused", advisory=str(exc))
+                finish_scan(code, datetime.utcnow(), progress["pages"], progress["queued"], str(exc))
             except ScanBudgetExhausted as exc:
                 result.update(progress, scan="budget_deferred", advisory=str(exc))
                 finish_scan(code, datetime.utcnow(), progress["pages"], progress["queued"], str(exc))
@@ -498,7 +508,8 @@ def run_recent_rechecks(*, scan: bool = True) -> dict:
         drain()
         result.update(backlog(code))
         result["daily_limit"] = DAILY_PRODUCTS
-        result["warning"] = bool(result["errors"] or result["oldest_days"] >= 7)
+        result["warning"] = bool(result["errors"] or result["oldest_days"] >= 7
+                                 or result["scan"] == "access_paused")
         results[code] = result
         print(f"[recent-recheck] {code}: scan={result['scan']}, checked={result['checked']}, "
               f"pending={result['pending']}, errors={len(result['errors'])}", flush=True)

@@ -4,6 +4,7 @@ import time
 from datetime import datetime, timedelta
 from .db import transaction
 from .rating_enrichment import CHECK_TABLE_SQL, candidates, check_book
+from .sources.chingwin_cloud_access import ChingwinCloudPaused, paused_reason
 from .sources.product_rating import PARSER_VERSIONS
 
 DAILY_LIMIT = 20
@@ -26,7 +27,8 @@ def claim_daily_budget(now: datetime, limit: int = DAILY_LIMIT) -> bool:
             return cursor.rowcount == 1
 
 
-def refresh_recent_ratings(*, limit: int = DAILY_LIMIT, minutes: float = 10) -> dict:
+def refresh_recent_ratings(*, limit: int = DAILY_LIMIT, minutes: float = 10,
+                           sources: tuple[str, ...] | None = None) -> dict:
     limit = min(max(int(limit), 0), DAILY_LIMIT)
     counts = dict(checked=0, updated=0, confirmed=0, unknown=0, errors=[], daily_limit=DAILY_LIMIT)
     if not limit or minutes <= 0:
@@ -38,7 +40,9 @@ def refresh_recent_ratings(*, limit: int = DAILY_LIMIT, minutes: float = 10) -> 
     deadline = time.monotonic() + min(minutes,10) * 60
     while counts["checked"] < limit:
         progressed = False
-        for code in SCHEDULED_RATING_SOURCES:
+        for code in SCHEDULED_RATING_SOURCES if sources is None else sources:
+            if paused_reason(code):
+                continue
             if time.monotonic() >= deadline:
                 return counts
             # 90-day recent arrivals / releases, not a full historical crawl.
@@ -50,7 +54,11 @@ def refresh_recent_ratings(*, limit: int = DAILY_LIMIT, minutes: float = 10) -> 
                     counts["budget_exhausted"] = True
                     return counts
                 time.sleep(1.5)
-                grade, raw, error, changed = check_book(row)
+                try:
+                    grade, raw, error, changed = check_book(row)
+                except ChingwinCloudPaused as exc:
+                    counts["access_paused"] = str(exc)
+                    break
                 progressed = True
                 counts["checked"] += 1
                 if code == "tohan" and error:
