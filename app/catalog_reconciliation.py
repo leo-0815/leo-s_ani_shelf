@@ -251,11 +251,13 @@ def previous_ids(items: list[dict]) -> list[dict]:
 
 
 def alias_page(after_id=0, limit=100) -> dict:
+    """Export v1 source aliases, which legacy clients only support for Ching Win."""
     from .repository import BOOK_FIELDS, serialize_row
     limit = min(max(int(limit), 1), 200)
     with transaction() as connection, connection.cursor() as cursor:
         cursor.execute("SELECT DISTINCT b.*,p.code AS publisher_code FROM books b JOIN publishers p ON p.id=b.publisher_id "
-                       "JOIN book_source_aliases a ON a.book_id=b.id AND a.alias_key<>b.source_key WHERE b.id>%s ORDER BY b.id LIMIT %s", (int(after_id), limit+1))
+                       "JOIN book_source_aliases a ON a.book_id=b.id AND a.alias_key<>b.source_key "
+                       "WHERE p.code='chingwin' AND b.id>%s ORDER BY b.id LIMIT %s", (int(after_id), limit+1))
         rows = cursor.fetchall()
         items = []
         selected = rows[:limit]

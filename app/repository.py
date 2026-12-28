@@ -448,20 +448,22 @@ def _find_tongli_matching_row(
         ),
     )
     from .book_identity import compatible
-    candidates = [row for row in cursor.fetchall() if compatible(row, data)]
+    candidates = cursor.fetchall()
+    stable = [row for row in candidates if not str(row.get("source_key") or "").startswith("planned:")]
     if _is_tongli_schedule(data):
-        stable = [
-            row
-            for row in candidates
-            if not str(row.get("source_key") or "").startswith("planned:")
-        ]
-        return stable[0] if len(stable) == 1 else None
+        matches = [row for row in stable if compatible(row, data)]
+        return matches[0] if len(matches) == 1 else None
     planned = [
         row
         for row in candidates
-        if str(row.get("source_key") or "").startswith("planned:")
+        if str(row.get("source_key") or "").startswith("planned:") and compatible(row, data)
     ]
-    return planned[0] if len(planned) == 1 else None
+    if len(planned) != 1:
+        return None
+    # A leftover plan might already belong to a known SKU. Compare the known
+    # product against the plan, not the incoming SKU: the two SKUs themselves
+    # can have different ISBNs while an ISBN-less plan could describe either.
+    return None if any(compatible(row, planned[0]) for row in stable) else planned[0]
 
 
 def list_books(

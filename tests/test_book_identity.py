@@ -6,6 +6,7 @@ from dataclasses import replace
 from datetime import date, datetime
 from unittest.mock import patch
 
+from app import catalog_reconciliation
 from app.book_identity import chingwin_source_kind
 from app.models import BookRecord, book_content_hash, detect_edition
 from app.repository import BOOK_FIELDS, upsert_book
@@ -72,7 +73,7 @@ class IdentitySqlTests(unittest.TestCase):
         self.db.execute("INSERT INTO publishers VALUES (2, 'tongli')")
         plan = BookRecord("tongli", "planned:abc", "作品A (5)", "manga",
                           "https://www.tongli.com.tw/Search1.aspx", release_status="scheduled")
-        regular = replace(plan, source_key="IC0005", release_status="released",
+        regular = replace(plan, source_key="IC0005", release_status="available",
                           source_url="https://www.tongli.com.tw/BooksDetail.aspx?Bd=IC0005")
         title = "作品A (5) 首刷限定版"
         limited = replace(regular, source_key="IC0005A", source_url=regular.source_url + "A",
@@ -118,6 +119,46 @@ class IdentitySqlTests(unittest.TestCase):
         upsert_book(replace(plan, title="作品A 外傳", series_title="作品A"))
         self.assertEqual(upsert_book(replace(regular, title="作品A 番外篇", series_title="作品A")),
                          "inserted")
+
+    def test_v1_alias_feed_only_exports_chingwin_even_when_tongli_has_aliases(self):
+        plan, regular, _ = self.tongli_records()
+        self.assertEqual([upsert_book(record) for record in (plan, regular, self.schedule, self.product)],
+                         ["inserted", "updated", "inserted", "updated"])
+        tongli, chingwin = self.rows()
+        self.assertEqual(self.db.execute(
+            "SELECT book_id FROM book_source_aliases WHERE publisher_id = 2 AND alias_key = ?",
+            (plan.source_key,)).fetchone()[0], tongli["id"])
+        from app.repository import transaction
+        with patch.object(catalog_reconciliation, "transaction", transaction):
+            page = catalog_reconciliation.alias_page(limit=1)
+            self.assertEqual(page["next_after_id"], chingwin["id"])
+            self.assertFalse(page["has_more"])
+            self.assertEqual(len(page["items"]), 1)
+            self.assertEqual(page["items"][0]["book"]["publisher_code"], "chingwin")
+            self.assertEqual(page["items"][0]["aliases"], [self.schedule.source_key])
+            self.assertEqual(catalog_reconciliation.alias_page(after_id=chingwin["id"])["items"], [])
+
+    def test_tongli_new_sku_does_not_take_over_leftover_plan_if_product_exists(self):
+        plan, regular, _ = self.tongli_records()
+        regular = replace(regular, isbn="9789861122533")
+        upsert_book(plan)
+        planned_id = self.rows()[0]["id"]
+        # Seed the legacy duplicate without applying today's identity resolver.
+        fields = ("publisher_id", "source_key", *BOOK_FIELDS)
+        prepared = regular.prepared()
+        self.db.execute(
+            f"INSERT INTO books ({','.join(fields)}) VALUES ({','.join('?' for _ in fields)})",
+            (2, regular.source_key, *(prepared[field] for field in BOOK_FIELDS)),
+        )
+        self.db.execute("INSERT INTO private_refs VALUES (?, 'selection', 'original plan')", (planned_id,))
+        replacement = replace(regular, source_key="IC0005B", source_url=regular.source_url + "B",
+                              isbn="9789861122540")
+        self.assertEqual(upsert_book(replacement), "inserted")
+        self.assertEqual({row["source_key"] for row in self.rows()},
+                         {plan.source_key, regular.source_key, replacement.source_key})
+        self.assertEqual(self.db.execute(
+            "SELECT source_key FROM private_refs JOIN books ON books.id = book_id"
+        ).fetchone()[0], plan.source_key)
 
     def test_schedule_to_product_keeps_id_private_refs_and_all_old_aliases(self):
         upsert_book(self.schedule)
