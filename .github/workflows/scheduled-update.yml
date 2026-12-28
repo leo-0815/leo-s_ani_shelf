@@ -17,6 +17,7 @@ on:
           - spp
           - tohan_audit
           - chingwin_probe
+          - chingwin_live
       test_recent_recheck_only:
         description: Run bounded recent-window sweep/retries only, without notifications
         required: false
@@ -117,6 +118,9 @@ jobs:
         env:
           ANISHELF_PUBLISHER: ${{ inputs.test_publisher_only }}
         run: python -m app.publisher_check "$ANISHELF_PUBLISHER"
+      - name: Run Ching Win daily stages against TiDB without notifications
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.test_publisher_only == 'chingwin_live' }}
+        run: python -m app.chingwin_live_verify
       - name: Audit legacy Tohan classifications without writes or notifications
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.test_publisher_only == 'tohan_audit' }}
         run: python -m app.tohan_scope_audit --limit 20
