@@ -52,7 +52,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ inputs.test_publisher_only == 'chingwin_probe' && 'anishelf-chingwin-probe' || 'anishelf-scheduled-update' }}
+  group: ${{ github.event_name == 'workflow_dispatch' && inputs.test_publisher_only == 'chingwin_probe' && 'anishelf-chingwin-probe' || (github.event_name == 'workflow_dispatch' && (inputs.test_email_only == true || inputs.test_email_user_id != '') && (inputs.test_publisher_only == '' || inputs.test_publisher_only == 'none') && inputs.test_recent_recheck_only != true && inputs.test_ratings_only != true && inputs.test_database_only != true && inputs.migrate_database_only != true && 'anishelf-test-email') || 'anishelf-scheduled-update' }}
   cancel-in-progress: false
 
 jobs:

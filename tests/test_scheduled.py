@@ -119,6 +119,209 @@ class ScheduledSourceTests(unittest.TestCase):
                 self.assertEqual(json.loads(stdout.getvalue())["chingwin_cloud"]["status"], status)
                 self.assertEqual(mocks["deliver_notifications"].call_args.kwargs["extra_events"], [])
 
+    def test_rating_refresh_exception_and_item_errors_alert_and_exit_nonzero(self):
+        from contextlib import ExitStack, redirect_stdout
+        from io import StringIO
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from app import scheduled
+
+        settings = SimpleNamespace(
+            public_url="https://example.test",
+            discord_webhook_url="",
+            notification_lead_days=(7, 3, 1, 0),
+        )
+        cases = (
+            ("exception_message", RuntimeError("rating pass crashed"), None, True, "rating pass crashed"),
+            ("exception_empty", RuntimeError(), None, True, "RuntimeError"),
+            (
+                "item_errors",
+                None,
+                {"checked": 3, "errors": [{"publisher": "spp", "source_key": "1", "error": "HTTP 503"}]},
+                True,
+                "spp（共 1 筆錯誤）",
+            ),
+            ("paused_only", None, {"checked": 0, "errors": [], "access_paused": "403"}, False, ""),
+            ("budget_only", None, {"checked": 20, "errors": [], "budget_exhausted": True}, False, ""),
+        )
+        for label, exc_to_raise, return_val, should_fail, expected_detail in cases:
+            with self.subTest(case=label), ExitStack() as stack:
+                for name, value in (
+                    ("get_settings", settings),
+                    ("ensure_schema", None),
+                    ("run_incremental_sources", 1),
+                    ("get_job", {"id": 1, "status": "completed"}),
+                    ("run_recent_rechecks", {}),
+                    ("deliver_email_notifications", {}),
+                ):
+                    stack.enter_context(patch.object(scheduled, name, return_value=value))
+                if exc_to_raise is not None:
+                    stack.enter_context(patch.object(scheduled, "refresh_recent_ratings", side_effect=exc_to_raise))
+                else:
+                    stack.enter_context(patch.object(scheduled, "refresh_recent_ratings", return_value=return_val))
+                discord = stack.enter_context(patch.object(scheduled, "deliver_notifications", return_value={}))
+                stdout = stack.enter_context(redirect_stdout(StringIO()))
+
+                if should_fail:
+                    with self.assertRaises(SystemExit) as exit_exc:
+                        scheduled.main()
+                    self.assertEqual(exit_exc.exception.code, 1)
+                    extra_events = discord.call_args.kwargs["extra_events"]
+                    self.assertEqual(len(extra_events), 1)
+                    self.assertIn("分級補查失敗", extra_events[0].line)
+                    self.assertIn(expected_detail, extra_events[0].line)
+                else:
+                    scheduled.main()
+                    self.assertEqual(discord.call_args.kwargs["extra_events"], [])
+
+                payload = json.loads(stdout.getvalue())
+                if exc_to_raise is not None:
+                    self.assertEqual(payload["rating_refresh"]["error"], expected_detail)
+
+    def test_discord_failure_still_prints_json_summary_and_exits_nonzero(self):
+        from contextlib import ExitStack, redirect_stdout
+        from io import StringIO
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from app import scheduled
+        from app.notifications import NotificationError
+
+        webhook = "https://discord.example/api/webhooks/123/secret-token"
+        settings = SimpleNamespace(
+            public_url="https://example.test",
+            discord_webhook_url=webhook,
+            notification_lead_days=(7, 3, 1, 0),
+        )
+        for exc in (
+            NotificationError("Discord webhook returned HTTP 500"),
+            RuntimeError(f"failed posting to {webhook}"),
+        ):
+            with self.subTest(exc=type(exc).__name__), ExitStack() as stack:
+                for name, value in (
+                    ("get_settings", settings),
+                    ("ensure_schema", None),
+                    ("run_incremental_sources", 1),
+                    ("get_job", {"id": 1, "status": "completed"}),
+                    ("refresh_recent_ratings", {"checked": 2, "errors": []}),
+                    ("run_recent_rechecks", {"spp": {"errors": [], "scan": "not_due"}}),
+                    ("deliver_email_notifications", {"enabled": True, "delivered_count": 0}),
+                ):
+                    stack.enter_context(patch.object(scheduled, name, return_value=value))
+                stack.enter_context(patch.object(scheduled, "deliver_notifications", side_effect=exc))
+                stdout = stack.enter_context(redirect_stdout(StringIO()))
+
+                with self.assertRaises(SystemExit) as exit_exc:
+                    scheduled.main()
+                self.assertEqual(exit_exc.exception.code, 1)
+
+                summary = json.loads(stdout.getvalue())
+                self.assertEqual(summary["job"]["status"], "completed")
+                self.assertEqual(summary["rating_refresh"]["checked"], 2)
+                self.assertTrue(summary["discord"]["enabled"])
+                self.assertIn("error", summary["discord"])
+                self.assertNotIn("secret-token", summary["discord"]["error"])
+
+    def test_chingwin_paused_writes_step_summary_without_alert_or_failure(self):
+        from contextlib import ExitStack, redirect_stderr, redirect_stdout
+        from io import StringIO
+        import json
+        import os
+        from pathlib import Path
+        import tempfile
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from app import scheduled
+        from app.sources.chingwin_cloud_access import ChingwinCloudPaused, cloud_access_for
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            summary_file = Path(tmpdir) / "step_summary.md"
+            for flag, blocked, expect_summary in (
+                ("true", True, True),
+                ("true", False, False),
+                ("false", False, False),
+            ):
+                if summary_file.exists():
+                    summary_file.unlink()
+                with self.subTest(flag=flag, blocked=blocked), ExitStack() as stack:
+                    def update(sources):
+                        if blocked:
+                            access = cloud_access_for("https://www.ching-win.com.tw")
+                            with self.assertRaises(ChingwinCloudPaused):
+                                access.pause("HTTP 403 challenge")
+                        return 1
+
+                    stack.enter_context(
+                        patch.dict(
+                            os.environ,
+                            {
+                                scheduled.CHINGWIN_AUTO_UPDATE: flag,
+                                "GITHUB_STEP_SUMMARY": str(summary_file),
+                            },
+                        )
+                    )
+                    for name, value in (
+                        ("ensure_schema", None),
+                        ("get_settings", SimpleNamespace(public_url="", discord_webhook_url="", notification_lead_days=[])),
+                        ("get_job", {"id": 1, "status": "completed"}),
+                        ("deliver_email_notifications", {}),
+                        ("refresh_recent_ratings", {}),
+                        ("run_recent_rechecks", {}),
+                    ):
+                        stack.enter_context(patch.object(scheduled, name, return_value=value))
+                    discord = stack.enter_context(patch.object(scheduled, "deliver_notifications", return_value={}))
+                    stack.enter_context(patch.object(scheduled, "run_incremental_sources", side_effect=update))
+                    stdout = stack.enter_context(redirect_stdout(StringIO()))
+
+                    scheduled.main()
+
+                    payload = json.loads(stdout.getvalue())
+                    self.assertEqual(discord.call_args.kwargs["extra_events"], [])
+                    if expect_summary:
+                        self.assertEqual(payload["chingwin_cloud"]["status"], "paused")
+                        text = summary_file.read_text(encoding="utf-8")
+                        self.assertIn("paused", text)
+                        self.assertIn("HTTP 403 challenge", text)
+                    else:
+                        self.assertFalse(summary_file.exists())
+
+            # Unwritable GITHUB_STEP_SUMMARY path must not fail or corrupt stdout JSON.
+            with ExitStack() as stack:
+                def pause_chingwin(sources):
+                    access = cloud_access_for("https://www.ching-win.com.tw")
+                    with self.assertRaises(ChingwinCloudPaused):
+                        access.pause("403")
+                    return 1
+
+                stack.enter_context(
+                    patch.dict(
+                        os.environ,
+                        {
+                            scheduled.CHINGWIN_AUTO_UPDATE: "true",
+                            "GITHUB_STEP_SUMMARY": tmpdir,
+                        },
+                    )
+                )
+                for name, value in (
+                    ("ensure_schema", None),
+                    ("get_settings", SimpleNamespace(public_url="", discord_webhook_url="", notification_lead_days=[])),
+                    ("get_job", {"id": 1, "status": "completed"}),
+                    ("deliver_email_notifications", {}),
+                    ("deliver_notifications", {}),
+                    ("refresh_recent_ratings", {}),
+                    ("run_recent_rechecks", {}),
+                ):
+                    stack.enter_context(patch.object(scheduled, name, return_value=value))
+                stack.enter_context(patch.object(scheduled, "run_incremental_sources", side_effect=pause_chingwin))
+                stdout = stack.enter_context(redirect_stdout(StringIO()))
+                stderr = stack.enter_context(redirect_stderr(StringIO()))
+
+                scheduled.main()
+
+                self.assertEqual(json.loads(stdout.getvalue())["chingwin_cloud"]["status"], "paused")
+                self.assertIn("GITHUB_STEP_SUMMARY", stderr.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -204,6 +204,88 @@ class NotificationTests(unittest.TestCase):
         self.assertEqual(request.get_method(), "POST")
         self.assertNotIn("secret-token", request.full_url)
 
+    def test_test_email_endpoint_enforces_user_daily_and_sitewide_quotas(self) -> None:
+        from app.abuse import SlidingWindow, TestEmailQuota
+        from app.server import Handler
+
+        now = [0.0]
+        quota = TestEmailQuota(
+            clock=lambda: now[0],
+            cooldown_seconds=60,
+            user_daily_limit=3,
+            global_hourly_limit=4,
+            global_daily_limit=5,
+        )
+
+        def post_test_email(user_id: int) -> tuple[dict, int]:
+            handler = object.__new__(Handler)
+            handler.path = "/api/notifications/test-email"
+            handler.headers = {}
+            handler.client_address = ("127.0.0.1", 12345)
+            handler.responses = []
+            handler._json = lambda payload, status=200, cookies=None: handler.responses.append(
+                (payload, int(status))
+            )
+            handler._require_user = lambda *_: {
+                "id": user_id,
+                "email": f"user{user_id}@example.com",
+                "role": "user",
+            }
+            handler._require_csrf = lambda user: True
+            handler._body = lambda: {}
+            handler.do_POST()
+            return handler.responses[-1]
+
+        settings = SimpleNamespace(email_test_mode="github_actions")
+        with patch("app.server.EMAIL_TEST_QUOTA", quota), patch(
+            "app.server.LIMITER", SlidingWindow(clock=lambda: now[0])
+        ), patch("app.server.PRE_AUTH_LIMITER", SlidingWindow(clock=lambda: now[0])), patch(
+            "app.server.get_settings", return_value=settings
+        ), patch("app.server.dispatch_test_email_workflow", return_value={"queued": True}) as dispatch:
+            # User 1 hits per-account 60s cooldown, then daily limit (3/day).
+            payload, status = post_test_email(1)
+            self.assertEqual(status, 200)
+            payload, status = post_test_email(1)
+            self.assertEqual(status, 429)
+            self.assertEqual(payload["quota_scope"], "user_cooldown")
+
+            now[0] = 60.0
+            self.assertEqual(post_test_email(1)[1], 200)
+            now[0] = 120.0
+            self.assertEqual(post_test_email(1)[1], 200)
+            now[0] = 180.0
+            payload, status = post_test_email(1)
+            self.assertEqual(status, 429)
+            self.assertEqual(payload["quota_scope"], "user_daily")
+            self.assertEqual(payload["retry_after"], 86400 - 180)
+            self.assertEqual(dispatch.call_count, 3)
+
+            # Denied requests from user 1 must not consume global quota.
+            self.assertEqual(post_test_email(2)[1], 200)
+            self.assertEqual(dispatch.call_count, 4)
+
+            # Site-wide hourly limit (4/hour) now blocks user 3 without consuming user 3's quota.
+            payload, status = post_test_email(3)
+            self.assertEqual(status, 429)
+            self.assertEqual(payload["quota_scope"], "global_hourly")
+            self.assertEqual(dispatch.call_count, 4)
+
+            # After 1 hour, hourly window reopens and user 3 succeeds (5th global send today).
+            now[0] = 3600.0
+            self.assertEqual(post_test_email(3)[1], 200)
+            self.assertEqual(dispatch.call_count, 5)
+
+            # Site-wide daily limit (5/day) blocks user 4 even though hourly window has room.
+            payload, status = post_test_email(4)
+            self.assertEqual(status, 429)
+            self.assertEqual(payload["quota_scope"], "global_daily")
+            self.assertEqual(dispatch.call_count, 5)
+
+            # After 24 hours from the first send, both user 1 and site-wide daily quotas reopen.
+            now[0] = 86400.0
+            self.assertEqual(post_test_email(1)[1], 200)
+            self.assertEqual(dispatch.call_count, 6)
+
 
 if __name__ == "__main__":
     unittest.main()
