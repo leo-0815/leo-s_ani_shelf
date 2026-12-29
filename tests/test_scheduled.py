@@ -322,6 +322,137 @@ class ScheduledSourceTests(unittest.TestCase):
                 self.assertEqual(json.loads(stdout.getvalue())["chingwin_cloud"]["status"], "paused")
                 self.assertIn("GITHUB_STEP_SUMMARY", stderr.getvalue())
 
+    def test_email_unexpected_exception_preserves_rating_alert_json_and_step_summary(self):
+        from contextlib import ExitStack, redirect_stdout
+        from io import StringIO
+        import json
+        import os
+        from pathlib import Path
+        import tempfile
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from app import scheduled
+        from app.notifications import NotificationError
+        from app.sources.chingwin_cloud_access import ChingwinCloudPaused, cloud_access_for
+
+        settings = SimpleNamespace(
+            public_url="https://example.test",
+            discord_webhook_url="https://discord.example/api/webhooks/1/secret",
+            notification_lead_days=(7, 3, 1, 0),
+            email_configured=True,
+        )
+
+        # Case 1: rating item error + unexpected Email RuntimeError + Chingwin paused.
+        with tempfile.TemporaryDirectory() as tmpdir, ExitStack() as stack:
+            summary_file = Path(tmpdir) / "step_summary.md"
+
+            def pause_chingwin(sources):
+                access = cloud_access_for("https://www.ching-win.com.tw")
+                with self.assertRaises(ChingwinCloudPaused):
+                    access.pause("HTTP 403 challenge")
+                return 1
+
+            stack.enter_context(
+                patch.dict(
+                    os.environ,
+                    {
+                        scheduled.CHINGWIN_AUTO_UPDATE: "true",
+                        "GITHUB_STEP_SUMMARY": str(summary_file),
+                    },
+                )
+            )
+            for name, value in (
+                ("ensure_schema", None),
+                ("get_settings", settings),
+                ("get_job", {"id": 1, "status": "completed"}),
+                (
+                    "refresh_recent_ratings",
+                    {"checked": 2, "errors": [{"publisher": "spp", "source_key": "1", "error": "HTTP 503"}]},
+                ),
+                ("run_recent_rechecks", {}),
+            ):
+                stack.enter_context(patch.object(scheduled, name, return_value=value))
+            stack.enter_context(patch.object(scheduled, "run_incremental_sources", side_effect=pause_chingwin))
+            stack.enter_context(
+                patch.object(
+                    scheduled,
+                    "deliver_email_notifications",
+                    side_effect=RuntimeError("db failed for secret-user@example.com password=topsecret"),
+                )
+            )
+            discord = stack.enter_context(
+                patch.object(scheduled, "deliver_notifications", return_value={"enabled": True, "delivered_count": 2})
+            )
+            stdout = stack.enter_context(redirect_stdout(StringIO()))
+
+            with self.assertRaises(SystemExit) as exit_exc:
+                scheduled.main()
+            self.assertEqual(exit_exc.exception.code, 1)
+
+            discord.assert_called_once()
+            extra_events = discord.call_args.kwargs["extra_events"]
+            self.assertEqual(len(extra_events), 2)
+            lines = "\n".join(event.line for event in extra_events)
+            self.assertIn("分級補查失敗", lines)
+            self.assertIn("spp（共 1 筆錯誤）", lines)
+            self.assertIn("RuntimeError", lines)
+            self.assertNotIn("secret-user@example.com", lines)
+            self.assertNotIn("topsecret", lines)
+
+            summary = json.loads(stdout.getvalue())
+            self.assertEqual(summary["job"]["status"], "completed")
+            self.assertEqual(len(summary["rating_refresh"]["errors"]), 1)
+            self.assertTrue(summary["email"]["enabled"])
+            self.assertIn("RuntimeError", summary["email"]["error"])
+            self.assertNotIn("secret-user@example.com", summary["email"]["error"])
+            self.assertNotIn("topsecret", summary["email"]["error"])
+            self.assertEqual(summary["chingwin_cloud"]["status"], "paused")
+
+            step_summary = summary_file.read_text(encoding="utf-8")
+            self.assertIn("paused", step_summary)
+            self.assertIn("HTTP 403 challenge", step_summary)
+
+        # Case 2: rating crash + unexpected Email error + Discord failure still emit sanitized JSON and exit 1.
+        with ExitStack() as stack:
+            for name, value in (
+                ("ensure_schema", None),
+                ("get_settings", settings),
+                ("run_incremental_sources", 1),
+                ("get_job", {"id": 1, "status": "completed"}),
+                ("run_recent_rechecks", {}),
+            ):
+                stack.enter_context(patch.object(scheduled, name, return_value=value))
+            stack.enter_context(
+                patch.object(scheduled, "refresh_recent_ratings", side_effect=RuntimeError("rating pass crashed"))
+            )
+            stack.enter_context(
+                patch.object(
+                    scheduled,
+                    "deliver_email_notifications",
+                    side_effect=RuntimeError("smtp_user=leak@example.com"),
+                )
+            )
+            discord = stack.enter_context(
+                patch.object(
+                    scheduled,
+                    "deliver_notifications",
+                    side_effect=NotificationError("Discord webhook returned HTTP 502"),
+                )
+            )
+            stdout = stack.enter_context(redirect_stdout(StringIO()))
+
+            with self.assertRaises(SystemExit) as exit_exc:
+                scheduled.main()
+            self.assertEqual(exit_exc.exception.code, 1)
+
+            discord.assert_called_once()
+            self.assertEqual(len(discord.call_args.kwargs["extra_events"]), 2)
+            summary = json.loads(stdout.getvalue())
+            self.assertEqual(summary["rating_refresh"]["error"], "rating pass crashed")
+            self.assertIn("RuntimeError", summary["email"]["error"])
+            self.assertNotIn("leak@example.com", summary["email"]["error"])
+            self.assertEqual(summary["discord"]["error"], "Discord webhook returned HTTP 502")
+
 
 if __name__ == "__main__":
     unittest.main()

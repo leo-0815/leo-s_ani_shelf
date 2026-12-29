@@ -86,8 +86,14 @@ def main() -> None:
         if email_result.get("configuration_error"):
             email_failure = str(email_result["configuration_error"])
     except NotificationError as exc:
-        email_failure = str(exc)
+        email_failure = str(exc) or type(exc).__name__
         email_result = {"enabled": True, "error": email_failure}
+    except Exception as exc:
+        email_failure = f"Email 通知發生非預期錯誤（{type(exc).__name__}）"
+        email_result = {
+            "enabled": bool(getattr(settings, "email_configured", False)),
+            "error": email_failure,
+        }
     rating_failure = rating_failure_summary(rating_result)
     recent_failure = recheck_failure_summary(recent_result)
     status_job = dict(job)
