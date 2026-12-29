@@ -16,8 +16,8 @@ approved change, but cannot independently approve their own implementation.
 
 - Use [docs/ROADMAP.md](docs/ROADMAP.md) for user-approved PR sequencing,
   ownership, dependencies, and progress. Keep unplanned ideas and historical
-  notes in `docs/future-work.md`. A roadmap entry is not authorization to
-  implement, publish, or deploy. Before assigning the next PR, distinguish
+  notes in `docs/future-work.md`. A roadmap entry is not itself authorization
+  to implement, publish, or deploy. Before assigning the next PR, distinguish
   completed work, accepted findings, and findings still needing verification.
 - Define one independently reviewable scope per PR by default. Assign an
   implementer and a different reviewer based on the task, environment, and
@@ -44,6 +44,32 @@ approved change, but cannot independently approve their own implementation.
   CI/CD or deployment configuration changes, or manual runs of scheduled
   workflows. Respect any narrower, explicit instruction for the task.
   Record verified milestones in the roadmap when authorized to update it.
+
+### Continue an authorized roadmap run
+
+- A user kickoff for the **approved roadmap sequence** is sufficient to
+  start and continue that sequence. It satisfies the roadmap's kickoff
+  requirement for stages within the approved run; do not request another
+  kickoff, item selection, or role assignment at each handoff. An instruction
+  for only one stage, or to stop after a stage, is not a kickoff for the
+  whole roadmap. Do not retroactively resume a paused or completed task.
+- When closing a stage, check the current roadmap and the actual completion
+  records (for example, merged PRs and release records). Identify the next
+  approved stage by name and state who implements and who independently
+  reviews it. If the same agent implements it and the run can continue, start
+  it without asking again. If it changes hands, provide a ready-to-paste
+  kickoff prompt with the stage, scope, roles, base, and evidence so the
+  user can relay it without reselecting the work. Do not claim that another
+  agent has started merely because a prompt was delivered.
+- Pause before a user-requested hold, an action outside the authorized
+  scope, a high-risk action without its specific authorization, or a stage
+  with an unmet prerequisite or unverified condition. Also pause a disputed
+  item after two rounds without agreement, as specified below. A failed
+  review or CI check blocks completion and release, but can be addressed
+  within the same authorized scope. Report the specific blocker and next
+  action; do not silently skip a gate or invent work when the approved
+  sequence ends. Existing independent-review, CI, and release gates remain
+  in force for every PR.
 
 ### Find and save handoffs
 
@@ -171,7 +197,12 @@ approved change, but cannot independently approve their own implementation.
   only if authorized; return the new SHA for independent review.”
 - **To release:** “PR #<n> at <head SHA> has independent approval in
   <reference>. Verify the release gates, then merge and deploy if needed
-  under the standing authorization. Record the result.” Approval never
-  starts the next roadmap item automatically.
+  under the standing authorization. Record the result, then check the
+  next approved stage under the active roadmap run.” PR approval alone
+  does not start a roadmap run or override its pause conditions.
+- **To start the next authorized stage:** “You implement <stage and scope>
+  from <base>; <reviewer> reviews independently. Read <roadmap and prior
+  record> and follow <prerequisites and authorized actions>. Continue the
+  approved run without reselecting the stage.”
 - **To escalate:** “At <SHA>, <item> is unresolved after two rounds.
   Compare the options and risks in <reference> and tell us which to use.”
