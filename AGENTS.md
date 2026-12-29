@@ -27,13 +27,22 @@ approved change, but cannot independently approve their own implementation.
   Website changes target `cloud/deployment`; work specific to the local
   edition uses the user-designated local base. Do not assume `main` is the
   cloud release branch or push directly to either shared branch.
-- A release operator is whoever the user authorizes for that PR. Verify
-  the current head against the independent approval, relevant CI, and target
-  branch before merging. Merge, Render deployment, and scheduled GitHub
-  Actions execution are separate events; follow the user's actual scope and
-  verify each requested action. For high-risk changes (schema, production
-  data, environment, CI/CD, or deployment settings), verify explicit
-  authorization for the specific action; do not infer it from approval.
+- **Codex is the default release operator**, regardless of who implements
+  or independently reviews. The roadmap needs to assign only the
+  implementer and independent reviewer.
+- **Standing user authorization:** For work the user has authorized, Codex
+  merges the existing PR without asking again once the implementer agrees
+  it is ready, the independent reviewer has approved its exact current
+  head SHA, all applicable CI checks are complete and passing, and there
+  is no unresolved disagreement or blocker. Verify the target branch and
+  head immediately before merging. If the merged website change calls for
+  a Render release, deploy the merge commit and smoke-test it without
+  requesting a second approval. A docs-only change needs no redeploy.
+- Merge, Render deployment, and scheduled GitHub Actions execution are
+  separate events. This standing authorization does not cover out-of-scope
+  changes, ad hoc production data writes, migrations, environment changes,
+  CI/CD or deployment configuration changes, or manual runs of scheduled
+  workflows. Respect any narrower, explicit instruction for the task.
   Record verified milestones in the roadmap when authorized to update it.
 
 ### Find and save handoffs
@@ -96,8 +105,10 @@ approved change, but cannot independently approve their own implementation.
   verdicts separate from the implementation handoff. In the handoff, list the
   acceptance criteria and evidence for each, changed files and behavior,
   tests run and skipped, remaining risks, and the
-  PR link and head SHA when available. Opening a PR does not complete report
-  review or independent PR review.
+  PR link and head SHA when available. When authorized to publish a PR,
+  commit and open it from a feature branch before formal independent
+  review, so the reviewer checks the actual head instead of an uncommitted
+  snapshot. Opening a PR does not finish either kind of review.
 - A different reviewer checks the actual PR diff against its base and verifies
   the head SHA, the relevant tests, and any requested fixes. Issue
   `[APPROVED]` or `[CHANGES REQUESTED]` for that SHA. Give actionable findings
@@ -114,15 +125,16 @@ approved change, but cannot independently approve their own implementation.
   scope, compatibility, security, data integrity, and test evidence, not
   personal style preferences. Do not bypass tests or smuggle in optional
   changes, dependencies, public API or schema changes beyond approved scope.
-- For a disputed finding, exchange evidence for at most two rounds. If still
-  unresolved (or a product or permission decision is needed sooner), stop
-  work on that item and report `[NEEDS USER DECISION]` with both positions,
+- For a disputed finding, exchange evidence for at most two rounds. Do not
+  ask the user to arbitrate in those rounds. If still unresolved after
+  round two, stop work on that item and report `[NEEDS USER DECISION]` with both positions,
   options, and risks. This is a blocked state, not approval. If evidence is
   merely unavailable, report the review as pending.
-- This protocol does not grant permission to push, open a PR, post a review
-  to GitHub, merge, deploy, or use production data. Follow the user's
-  authorization for each action. Do not copy credentials or private account
-  data into a handoff, review, or PR.
+- The standing authorization above applies only to in-scope merges and
+  necessary Render releases. Do not infer permission to start new work,
+  push, open a PR, post to GitHub, or use production data from a review
+  verdict. Do not copy credentials or private account data into a handoff,
+  review, or PR.
 
 ### Required completion records and relay prompts
 
@@ -157,6 +169,9 @@ approved change, but cannot independently approve their own implementation.
 - **To revise:** “For PR #<n> at <reviewed SHA>, address the authorized
   blockers in <review reference>. Report tests and the new head. Publish
   only if authorized; return the new SHA for independent review.”
-- **To release or escalate:** “At <SHA>, the evidence and decision needed
-  are <reference>. Confirm the permitted action before proceeding.” Approval
-  never starts the next roadmap item automatically.
+- **To release:** “PR #<n> at <head SHA> has independent approval in
+  <reference>. Verify the release gates, then merge and deploy if needed
+  under the standing authorization. Record the result.” Approval never
+  starts the next roadmap item automatically.
+- **To escalate:** “At <SHA>, <item> is unresolved after two rounds.
+  Compare the options and risks in <reference> and tell us which to use.”
