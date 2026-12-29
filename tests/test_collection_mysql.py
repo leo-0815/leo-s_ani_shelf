@@ -30,6 +30,7 @@ class CollectionMySQLTests(unittest.TestCase):
             with connection.cursor() as cursor:
                 for table in (
                     "books",
+                    "book_source_aliases",
                     "collection_items",
                     "catalog_changes",
                     "release_history",
