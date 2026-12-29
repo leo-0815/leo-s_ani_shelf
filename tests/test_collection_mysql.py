@@ -36,8 +36,6 @@ class CollectionMySQLTests(unittest.TestCase):
                     "recommendation_dismissals",
                     "wishlist_items",
                     "followed_series",
-                    "user_preferences",
-                    "app_migrations",
                 ):
                     cursor.execute(f"CREATE TEMPORARY TABLE _smoke_{table} LIKE {table}")
                     cursor.execute(f"ALTER TABLE _smoke_{table} RENAME TO {table}")
@@ -137,6 +135,13 @@ class CollectionMySQLTests(unittest.TestCase):
                     migrate_general_audience_default,
                 )
                 from app.repository import list_books, upcoming_books, list_publishers, quality_report
+                # Create user_preferences/app_migrations temporary tables after
+                # collect_email_events, because MySQL forbids reopening a temporary
+                # table twice in notification_visibility_sql()'s correlated subqueries.
+                with connection.cursor() as cursor:
+                    for table in ("user_preferences", "app_migrations"):
+                        cursor.execute(f"CREATE TEMPORARY TABLE _smoke_{table} LIKE {table}")
+                        cursor.execute(f"ALTER TABLE _smoke_{table} RENAME TO {table}")
                 with patch("app.preferences.transaction", local_transaction):
                     self.assertFalse(get_preferences(1)["general_audience"])
                     set_preferences(1, {"general_audience": True})
