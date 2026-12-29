@@ -1,8 +1,9 @@
 """Opt-in real MySQL 8 integration tests using a disposable test database.
 
-Verifies ensure_schema() idempotency, upsert_book() with TongLi edition/alias
-handling, catalog_reconciliation.merge_pair() rollback and commit with real
-foreign keys, and guest_import.migrate() rollback and commit.
+Verifies ensure_schema() idempotency, setup-failure cleanup safety,
+upsert_book() with TongLi edition/alias handling,
+catalog_reconciliation.merge_pair() rollback and commit with real foreign keys,
+and guest_import.migrate() rollback and commit.
 """
 import os
 import secrets
@@ -12,6 +13,19 @@ from pathlib import Path
 from unittest.mock import patch
 
 
+def _drop_database(base_settings, db_name: str) -> None:
+    from app.db import close_connection_pools, connect
+
+    close_connection_pools()
+    conn = connect(base_settings, include_database=False)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(f"DROP DATABASE IF EXISTS `{db_name}`")
+        conn.commit()
+    finally:
+        conn.close()
+
+
 @unittest.skipUnless(os.getenv("ANISHELF_TEST_LOCAL_MYSQL") == "1", "opt-in local MySQL test")
 class SchemaAndTransactionsMySQLTests(unittest.TestCase):
     def setUp(self):
@@ -19,11 +33,11 @@ class SchemaAndTransactionsMySQLTests(unittest.TestCase):
         from app.db import close_connection_pools, connect, ensure_schema
 
         load_dotenv(Path(__file__).resolve().parents[1] / ".env")
-        settings = get_settings()
-        self.assertIn(settings.db_host, {"127.0.0.1", "localhost"}, "Never run against a cloud DB")
+        base_settings = get_settings()
+        self.assertIn(base_settings.db_host, {"127.0.0.1", "localhost"}, "Never run against a cloud DB")
+        self.base_settings = base_settings
         self.db_name = f"_anishelf_ci_{secrets.token_hex(6)}"
-        self._env_patch = None
-        admin_conn = connect(settings, include_database=False)
+        admin_conn = connect(base_settings, include_database=False)
         try:
             with admin_conn.cursor() as cur:
                 cur.execute(
@@ -32,32 +46,63 @@ class SchemaAndTransactionsMySQLTests(unittest.TestCase):
                 )
             admin_conn.commit()
         except Exception as exc:
-            admin_conn.close()
             if getattr(exc, "args", None) and exc.args[0] in {1044, 1142}:
                 self.skipTest(f"MySQL user lacks CREATE DATABASE privilege for disposable DB: {exc}")
             raise
-        admin_conn.close()
-
-        close_connection_pools()
-        self._env_patch = patch.dict(os.environ, {"ANISHELF_DB_NAME": self.db_name})
-        self._env_patch.start()
-        ensure_schema()
-
-    def tearDown(self):
-        from app.config import get_settings
-        from app.db import close_connection_pools, connect
-
-        close_connection_pools()
-        if self._env_patch is not None:
-            self._env_patch.stop()
-        settings = get_settings()
-        admin_conn = connect(settings, include_database=False)
-        try:
-            with admin_conn.cursor() as cur:
-                cur.execute(f"DROP DATABASE IF EXISTS `{self.db_name}`")
-            admin_conn.commit()
         finally:
             admin_conn.close()
+
+        # Register cleanup immediately after each acquired resource so failures
+        # during setUp() still drop only this test's DB and restore env/pools.
+        self.addCleanup(_drop_database, base_settings, self.db_name)
+        env_patch = patch.dict(os.environ, {"ANISHELF_DB_NAME": self.db_name})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        self.addCleanup(close_connection_pools)
+
+        close_connection_pools()
+        ensure_schema()
+
+    def test_setup_failure_restores_env_and_drops_only_created_db(self):
+        from app.config import get_settings
+        from app.db import connect, transaction
+        from tests.test_collection_mysql import CollectionMySQLTests
+
+        orig_env = os.environ.get("ANISHELF_DB_NAME")
+        orig_db = get_settings().db_name
+        cases = [
+            SchemaAndTransactionsMySQLTests("test_ensure_schema_is_idempotent_under_strict_mysql8"),
+            CollectionMySQLTests("test_full_flow_in_isolated_database"),
+        ]
+        for failed_case in cases:
+            result = unittest.TestResult()
+            with patch("app.db.ensure_schema", side_effect=RuntimeError("simulated init failure")):
+                failed_case.run(result)
+
+            self.assertEqual(len(result.errors), 1)
+            self.assertIn("simulated init failure", result.errors[0][1])
+            self.assertNotEqual(failed_case.db_name, orig_db)
+            # Environment override and connection target must be restored to prior values.
+            self.assertEqual(os.environ.get("ANISHELF_DB_NAME"), orig_env)
+            self.assertEqual(get_settings().db_name, orig_db)
+
+            # Only the failed run's disposable DB was dropped; pre-existing DBs remain intact.
+            conn = connect(self.base_settings, include_database=False)
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SHOW DATABASES LIKE %s", (failed_case.db_name,))
+                    self.assertIsNone(cur.fetchone(), "Failed setUp() must drop its disposable DB")
+                    cur.execute("SHOW DATABASES LIKE %s", (orig_db,))
+                    self.assertIsNotNone(cur.fetchone(), "Cleanup must not drop active DB")
+                    cur.execute("SHOW DATABASES LIKE %s", (self.base_settings.db_name,))
+                    self.assertIsNotNone(cur.fetchone(), "Cleanup must not drop base DB")
+            finally:
+                conn.close()
+
+        # Verify subsequent pooled transactions still target the restored original database.
+        with transaction() as conn, conn.cursor() as cur:
+            cur.execute("SELECT DATABASE() AS db_name")
+            self.assertEqual(cur.fetchone()["db_name"], orig_db)
 
     def test_ensure_schema_is_idempotent_under_strict_mysql8(self):
         from app.db import ensure_schema, transaction
