@@ -73,7 +73,7 @@ class ServerAuthorizationTests(unittest.TestCase):
     def test_preferences_save_targets_current_user_not_payload_user(self) -> None:
         handler = self.handler()
         handler.path = "/api/preferences"
-        handler._require_user = lambda: {"id": 7, "role": "user"}
+        handler._require_user = lambda *_: {"id": 7, "role": "user"}
         handler._require_csrf = lambda user: True
         handler._body = lambda: {"general_audience": True, "user_id": 99}
         with patch("app.server.set_preferences", return_value={"general_audience": True}) as save:
@@ -84,7 +84,7 @@ class ServerAuthorizationTests(unittest.TestCase):
     def test_preferences_write_is_csrf_protected(self) -> None:
         handler = self.handler()
         handler.path = "/api/preferences"
-        handler._require_user = lambda: {"id": 7, "role": "user"}
+        handler._require_user = lambda *_: {"id": 7, "role": "user"}
         handler._require_csrf = lambda user: False
         with patch("app.server.set_preferences") as save:
             handler.do_POST()
@@ -159,7 +159,7 @@ class ServerAuthorizationTests(unittest.TestCase):
     ) -> None:
         handler = self.handler()
         handler.path = "/api/notifications/test-email"
-        handler._require_user = lambda: {
+        handler._require_user = lambda *_: {
             "id": 7,
             "email": "reader@example.com",
             "role": "user",
@@ -183,7 +183,7 @@ class ServerAuthorizationTests(unittest.TestCase):
     ) -> None:
         handler = self.handler()
         handler.path = "/api/notifications/test-discord"
-        handler._require_user = lambda: {
+        handler._require_user = lambda *_: {
             "id": 7,
             "email": "reader@example.com",
             "role": "user",
@@ -206,7 +206,7 @@ class ServerAuthorizationTests(unittest.TestCase):
     ) -> None:
         handler = self.handler()
         handler.path = "/api/notifications/test-email"
-        handler._require_user = lambda: {
+        handler._require_user = lambda *_: {
             "id": 7,
             "email": "reader@example.com",
             "role": "user",

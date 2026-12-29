@@ -72,16 +72,16 @@ class ResourceTests(unittest.TestCase):
         self.guard=ResourceGuard(clock=lambda:self.now[0],identity_capacity=2,max_wait=0)
         self.public('a');self.public('b')
         with self.assertRaises(ReadDenied):self.public('c')
-        self.assertEqual(len(self.guard.identities),2)
+        self.assertEqual(len(self.guard.guest_identities),2)
         self.now[0]=3600;self.public('c')
-        self.assertEqual(len(self.guard.identities),1)
+        self.assertEqual(len(self.guard.guest_identities),1)
 
-    def test_global_miss_budget_covers_rotating_guests_but_cache_hits_survive(self):
-        self.guard=ResourceGuard(clock=lambda:0,global_budget=3,max_wait=0)
+    def test_guest_miss_budget_is_shared_but_cache_hits_survive(self):
+        self.guard=ResourceGuard(clock=lambda:0,global_budget=6,max_wait=0)
         self.public('a')
         with self.assertRaises(ReadDenied):self.public('b',query={'q':'different'})
         self.public('b')
-        self.assertEqual(self.guard.snapshot()['global_denied'],1)
+        self.assertEqual(self.guard.snapshot()['guest_global_denied'],1)
 
     def test_singleflight_and_concurrency_bound_work_before_loader(self):
         entered,finish=Event(),Event()
@@ -209,6 +209,31 @@ class ResourceHTTPTests(unittest.TestCase):
         self.request('/api/guest/books?general=0',headers=h)
         self.assertEqual(self.public.call_count,2)
 
+    def test_guest_read_budget_and_identity_slots_leave_room_for_account_reads(self):
+        user = {'id': 7, 'role': 'user', 'general_audience': True}
+        self.auth.return_value = user
+        headers = {'Cookie': SESSION_COOKIE + '=account'}
+        guard = ResourceGuard(clock=lambda: 0, global_budget=12, identity_capacity=1, max_wait=0)
+        with (patch('app.server.RESOURCES', guard),
+              patch('app.server.read_allowlist_user_ids', return_value=frozenset({7})),
+              patch('app.server.list_books', return_value={'items': []}) as books):
+            # Both guest entrypoints charge the same guest lane.
+            self.assertEqual(self.request('/api/guest/books')[0], 200)
+            self.assertEqual(self.request('/api/guest/books?q=next')[0], 200)
+            self.assertEqual(self.request('/api/guest/books?q=over-budget')[0], 503)
+            with self.assertRaises(ReadDenied), guard.read(
+                    'guest:' + self.visitor, '/api/guest/resolve', {}, guest=True):
+                self.fail('guest resolve must respect guest budget')
+            self.assertEqual(self.request('/api/guest/resolve', 'POST', {'series': []})[0], 503)
+            self.resolve.assert_not_called()
+            self.assertEqual(guard.snapshot()['guest_global_denied'], 3)
+            with patch('app.server.read_allowlist_user_ids', return_value=frozenset()):
+                self.assertEqual(self.request('/api/books', headers=headers)[0], 200)
+            self.assertEqual(self.request('/api/books', headers=headers)[0], 200)
+            self.assertEqual(books.call_count, 2)
+            self.assertEqual(guard.snapshot()['global_cost_used'], 12)
+            self.assertEqual(guard.snapshot()['guest_global_cost_used'], 6)
+
     def test_busy_read_still_allows_private_write_and_admin_only_metrics(self):
         from app import server
         user={'id':7,'role':'user','general_audience':True,'csrf_token':'csrf'}
@@ -311,8 +336,8 @@ class ResourceHTTPTests(unittest.TestCase):
             pre_key = f"pre:{server.session_identity(token, '')}:browse"
             for _ in range(20):
                 self.assertEqual(server.LIMITER.check(pre_key), 0)
-            for _ in range(399):
-                self.assertEqual(server.LIMITER.check('auth-lookup-budget', 400), 0)
+            for _ in range(server.VERIFIED_LOOKUPS):
+                self.assertEqual(server.AUTH_LOOKUPS.check('verified', server.VERIFIED_LOOKUPS), 0)
             self.assertEqual(self.request('/api/books', headers=headers)[0], 429)
             self.auth.assert_not_called()
             load.assert_not_called()
@@ -323,7 +348,6 @@ class ResourceHTTPTests(unittest.TestCase):
         with (patch('app.server.read_allowlist_user_ids', return_value=frozenset({7})),
               patch('app.server.RESOURCES', guard),
               patch('app.server.list_books', return_value={'items': []}) as load):
-            auth_key = 'auth-lookup-budget'
             for i, (user, expected) in enumerate(((None, 401), ({'id': 8, 'role': 'user'}, 200))):
                 headers = {'Cookie': SESSION_COOKIE + '=' + str(i) * 64}
                 self.auth.return_value = user
@@ -332,7 +356,8 @@ class ResourceHTTPTests(unittest.TestCase):
                 for _ in range(10):
                     self.assertEqual(self.request('/api/books', headers=headers)[0], 429)
                 self.assertEqual(self.auth.call_count, 20 * (i + 1))
-                self.assertEqual(len(server.LIMITER.entries[auth_key]), 20 * (i + 1))
+            self.assertEqual(len(server.AUTH_LOOKUPS.entries['unverified']), 21)
+            self.assertEqual(len(server.AUTH_LOOKUPS.entries['verified']), 19)
             self.assertEqual(load.call_count, 20)
 
     def test_warm_hint_never_authorizes_revoked_session(self):

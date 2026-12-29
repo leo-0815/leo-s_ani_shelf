@@ -14,7 +14,11 @@ from time import monotonic
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from .abuse import LIMITER, READ_SESSION_HINTS, RequestError, category, csv_cell, session_identity, validate_query
+from .abuse import (
+    AUTH_CONFIG_LIMITER, AUTH_LOOKUPS, GUEST_ISSUE_LIMITER, GUEST_LIMITER, LIMITER, LOGIN_LIMITER, PRE_AUTH_LIMITER,
+    READ_SESSION_HINTS, UNVERIFIED_LOOKUPS, VERIFIED_LOOKUPS, RequestError,
+    category, csv_cell, session_identity, validate_query,
+)
 from . import guest
 from .resource_guards import RESOURCES, ReadDenied, protected_read
 
@@ -178,8 +182,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Retry-After", str(self._retry_after))
         super().end_headers()
 
-    def _rate_check(self, key: str, bucket: str, limit: int = 20, seconds: int = 60) -> bool:
-        retry = LIMITER.check(key, limit, seconds)
+    def _rate_check(self, key: str, bucket: str, limit: int = 20, seconds: int = 60, *, limiter=None) -> bool:
+        retry = (LIMITER if limiter is None else limiter).check(key, limit, seconds)
         if not retry:
             return True
         self._rate_limited(bucket, retry)
@@ -196,15 +200,18 @@ class Handler(BaseHTTPRequestHandler):
         if user is not None:
             return self._rate_check(f"user:{user['id']}:{bucket}", bucket)
         validate_query(parsed)
-        token = cookie_value(self.headers.get("Cookie"), SESSION_COOKIE) or ""
+        peer = str(getattr(self, "client_address", ("unknown",))[0])
+        if parsed.path == "/api/auth/config" and method == "GET":
+            # Public configuration has no DB work and does not consume OAuth quota.
+            return self._rate_check("public-auth-config", bucket, 400, limiter=AUTH_CONFIG_LIMITER)
         if parsed.path.startswith("/auth/"):
             # Login initiation creates DB state before an account exists; do not
             # let an attacker reset this quota by inventing session cookies.
-            token = ""
-        peer = str(getattr(self, "client_address", ("unknown",))[0])
-        visitor = None if parsed.path.startswith("/auth/") else guest.identity(cookie_value(self.headers.get("Cookie"), guest.COOKIE))
-        identity = "guest:" + visitor if visitor and not token else session_identity(token, peer)
-        return self._rate_check(f"pre:{identity}:{bucket}", bucket)
+            return self._rate_check(f"oauth:{peer}", bucket, limiter=LOGIN_LIMITER)
+        token = cookie_value(self.headers.get("Cookie"), SESSION_COOKIE) or ""
+        identity = session_identity(token, peer)
+        limiter = LIMITER if token and READ_SESSION_HINTS.known(identity) else PRE_AUTH_LIMITER
+        return self._rate_check(f"pre:{identity}:{bucket}", bucket, limiter=limiter)
 
     def _allowlist_read_user(self, parsed: Any, token: str, allowlist: frozenset[int]) -> dict[str, Any] | None:
         validate_query(parsed)
@@ -212,22 +219,27 @@ class Handler(BaseHTTPRequestHandler):
         bucket = category(parsed.path, "GET")
         pre_key = f"pre:{session_hash}:{bucket}"
         known = READ_SESSION_HINTS.known(session_hash, allowlist)
+        limiter = LIMITER if READ_SESSION_HINTS.known(session_hash) else PRE_AUTH_LIMITER
         ticket = None
         if not known:
-            retry, ticket = LIMITER.reserve(pre_key)
+            retry, ticket = limiter.reserve(pre_key)
             if retry:
                 self._rate_limited(bucket, retry)
                 return None  # Never look up an unknown session after its precheck is exhausted.
-        if not self._rate_check("auth-lookup-budget", "auth", 400):
+        allowed, user = self._lookup_user()
+        if not allowed:
             return None
-        user = self._verified_session_user()
-        if user and user["id"] in allowlist:
+        if not user:
+            self._json({"error": "Authentication required"}, HTTPStatus.UNAUTHORIZED)
+            return None
+        if user["id"] in allowlist:
             if ticket is not None:
-                LIMITER.release(pre_key, ticket)
-            READ_SESSION_HINTS.remember(session_hash, user["id"])
+                limiter.release(pre_key, ticket)
         elif known:
-            READ_SESSION_HINTS.forget(session_hash)
-            if user and not self._rate_check(pre_key, bucket):
+            if not self._rate_check(pre_key, bucket):
+                return None
+        elif limiter is PRE_AUTH_LIMITER:
+            if not self._rate_check(pre_key, bucket):
                 return None
         return user
 
@@ -266,9 +278,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"google_enabled": get_settings().auth_configured})
                 return
             if parsed.path == "/api/auth/me":
-                if not self._rate_check("auth-lookup-budget", "auth", 400):
+                allowed, user = self._lookup_user()
+                if not allowed:
                     return
-                user = current_user(self.headers.get("Cookie"))
+                if not self._seed_verified_precheck(parsed, "GET", user):
+                    return
                 if user and not self._guard_request(parsed, "GET", user):
                     return
                 self._json({"authenticated": bool(user), "user": user})
@@ -286,7 +300,7 @@ class Handler(BaseHTTPRequestHandler):
             if not parsed.path.startswith("/api/"):
                 self._static(parsed.path)
                 return
-            user = verified_user or self._require_user()
+            user = verified_user or self._require_user(parsed, "GET")
             exempt = bool(user and user["id"] in allowlist)
             if user and (exempt or self._guard_request(parsed, "GET", user)):
                 if protected_read(parsed.path):
@@ -532,9 +546,9 @@ class Handler(BaseHTTPRequestHandler):
                 visitor = guest.identity(cookie_value(self.headers.get("Cookie"), guest.COOKIE))
                 if not visitor:
                     self._json({"error": "訪客識別已過期", "guest_expired": True}, HTTPStatus.UNAUTHORIZED)
-                elif self._rate_check(f"guest:{visitor}:browse", "browse"):
+                elif self._rate_check(f"guest:{visitor}:browse", "browse", limiter=GUEST_LIMITER):
                     payload = self._body()
-                    with RESOURCES.read(f"guest:{visitor}", parsed.path, {}, payload):
+                    with RESOURCES.read(f"guest:{visitor}", parsed.path, {}, payload, guest=True):
                         self._json(guest.resolve_series(payload))
                 return
             if parsed.path.startswith("/api/guest/"):
@@ -570,13 +584,15 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if not self._guard_request(parsed, "POST"):
                 return
-            user = self._require_user()
+            user = self._require_user(parsed, "POST")
             if not user or not self._require_csrf(user):
                 return
             if not self._guard_request(parsed, "POST", user):
                 return
             if parsed.path == "/api/auth/logout":
                 logout(self.headers.get("Cookie"))
+                token = cookie_value(self.headers.get("Cookie"), SESSION_COOKIE)
+                READ_SESSION_HINTS.forget(session_identity(token, ""))
                 self._json({"ok": True}, cookies=[clear_cookie(SESSION_COOKIE)])
                 return
             payload = self._body()
@@ -736,7 +752,7 @@ class Handler(BaseHTTPRequestHandler):
             parsed = urlparse(self.path)
             if not self._guard_request(parsed, "DELETE"):
                 return
-            user = self._require_user()
+            user = self._require_user(parsed, "DELETE")
             if not user or not self._require_csrf(user):
                 return
             if not self._guard_request(parsed, "DELETE", user):
@@ -781,18 +797,39 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             self._json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
 
-    def _require_user(self) -> dict[str, Any] | None:
-        # A global safety fuse bounds auth DB work even if invalid cookies rotate.
-        # It is not a replacement for the per-account 20/min category limits.
-        if not self._rate_check("auth-lookup-budget", "auth", 400):
+    def _require_user(self, parsed, method) -> dict[str, Any] | None:
+        allowed, user = self._lookup_user()
+        if not allowed or not self._seed_verified_precheck(parsed, method, user):
             return None
-        return self._verified_session_user()
-
-    def _verified_session_user(self) -> dict[str, Any] | None:
-        user = current_user(self.headers.get("Cookie"))
         if not user:
             self._json({"error": "Authentication required"}, HTTPStatus.UNAUTHORIZED)
         return user
+
+    def _seed_verified_precheck(self, parsed, method, user):
+        if not user or not getattr(self, "_new_session_hint", None):
+            return True
+        bucket = category(parsed.path, method)
+        return self._rate_check(f"pre:{self._new_session_hint}:{bucket}", bucket)
+
+    def _lookup_user(self):
+        cookie = self.headers.get("Cookie")
+        token = cookie_value(cookie, SESSION_COOKIE)
+        self._new_session_hint = None
+        if not token:
+            return True, None  # No DB work to budget without a session cookie.
+        identity = session_identity(token, "")
+        known = READ_SESSION_HINTS.known(identity)
+        lane, limit = ("verified", VERIFIED_LOOKUPS) if known else ("unverified", UNVERIFIED_LOOKUPS)
+        if not self._rate_check(lane, "auth", limit, limiter=AUTH_LOOKUPS):
+            return False, None
+        user = current_user(cookie)
+        if user:
+            READ_SESSION_HINTS.remember(identity, user["id"])
+            if not known:
+                self._new_session_hint = identity
+        elif known:
+            READ_SESSION_HINTS.forget(identity)
+        return True, user
 
     def _guest_session(self, path: str) -> None:
         settings = get_settings()
@@ -804,13 +841,13 @@ class Handler(BaseHTTPRequestHandler):
         token = cookie_value(self.headers.get("Cookie"), guest.COOKIE)
         visitor = guest.identity(token)
         if visitor:
-            if not self._rate_check(f"guest:{visitor}:auth", "auth"):
+            if not self._rate_check(f"guest:{visitor}:auth", "auth", limiter=GUEST_LIMITER):
                 return
         else:
             peer = str(getattr(self, "client_address", ("unknown",))[0])
             # Only issuance is source-limited. Verified visitors have independent
             # quotas even behind Render's proxy; no spoofable forwarded IP used.
-            if not self._rate_check(f"guest-issue:{peer}", "auth"):
+            if not self._rate_check(f"guest-issue:{peer}", "auth", limiter=GUEST_ISSUE_LIMITER):
                 return
         if path.endswith("/end"):
             self._json({"ok": True}, cookies=[clear_cookie(guest.COOKIE)])
@@ -830,7 +867,7 @@ class Handler(BaseHTTPRequestHandler):
         bucket = category("/api/" + path, "GET")
         if path == "book-batch":
             bucket = "browse"
-        if not self._rate_check(f"guest:{visitor}:{bucket}", bucket):
+        if not self._rate_check(f"guest:{visitor}:{bucket}", bucket, limiter=GUEST_LIMITER):
             return
         query = {key: values[0] for key, values in parse_qs(parsed.query).items()}
         self._json(RESOURCES.public(f"guest:{visitor}", path, query,
@@ -936,7 +973,8 @@ class Handler(BaseHTTPRequestHandler):
         state = query.get("state", [""])[0]
         code = query.get("code", [""])[0]
         cookie_state = cookie_value(self.headers.get("Cookie"), OAUTH_STATE_COOKIE)
-        token, _user = finish_google_login(code, state, cookie_state)
+        token, user = finish_google_login(code, state, cookie_state)
+        READ_SESSION_HINTS.remember(session_identity(token, ""), user["id"])
         self._redirect(
             "/",
             [

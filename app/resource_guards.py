@@ -104,7 +104,10 @@ class ResourceGuard:
         self.condition = Condition(self.lock)
         self.max_wait, self.queue_capacity, self.waiting = max_wait, queue_capacity, 0
         self.identities = {}
+        self.guest_identities = {}
         self.global_window = _Window(60, 5)
+        self.guest_window = _Window(60, 5)
+        self.guest_budget = global_budget // 2
         self.cache = OrderedDict()
         self.cache_bytes = self.active = self.generation = 0
         self.inflight = set()
@@ -112,19 +115,23 @@ class ResourceGuard:
         self.cooldown_until = 0
         self.started = clock()
         self.counts = {key: 0 for key in ('cache_hits', 'cache_misses', 'budget_denied',
-                      'capacity_denied', 'global_denied', 'circuit_denied', 'coalesced', 'slow_reads', 'failed_reads')}
+                      'capacity_denied', 'global_denied', 'guest_global_denied',
+                      'circuit_denied', 'coalesced', 'slow_reads', 'failed_reads')}
 
-    def _charge(self, owner, cost, now):
+    def _charge(self, owner, cost, now, *, guest=False):
         # Call only while holding self.lock. Never retain cookies or query text.
-        self.identities = {key: pair for key, pair in self.identities.items()
-                           if pair[1].rows and pair[1].rows[-1][0] + 3600 > now}
+        identities = self.guest_identities if guest else self.identities
+        expired = [key for key, pair in identities.items()
+                   if not pair[1].rows or pair[1].rows[-1][0] + 3600 <= now]
+        for old in expired:
+            del identities[old]
         key = sha256(owner.encode()).hexdigest()
-        if key not in self.identities:
-            if len(self.identities) >= self.identity_capacity:
+        if key not in identities:
+            if len(identities) >= self.identity_capacity:
                 self.counts['capacity_denied'] += 1
                 raise ReadDenied('查詢保護容量暫時已滿，請稍後再試', retry_after=5)
-            self.identities[key] = (_Window(60, 5), _Window(3600, 60))
-        minute, hour = self.identities[key]
+            identities[key] = (_Window(60, 5), _Window(3600, 60))
+        minute, hour = identities[key]
         retry = max(minute.retry(now, cost, self.minute_budget), hour.retry(now, cost, self.hour_budget))
         if retry:
             self.counts['budget_denied'] += 1
@@ -132,7 +139,7 @@ class ResourceGuard:
         minute.add(now, cost)
         hour.add(now, cost)
 
-    def _reserve(self, now, cost):
+    def _reserve(self, now, cost, *, guest=False):
         # A small bounded wait absorbs normal pages issuing 2-3 parallel reads.
         # Do not grow an unbounded queue of threads during a flood.
         if self.active >= self.concurrency and self.waiting < self.queue_capacity and self.max_wait > 0:
@@ -157,6 +164,12 @@ class ResourceGuard:
         if retry:
             self.counts['global_denied'] += 1
             raise ReadDenied('目前公共與書架查詢量較大，請稍後再試', retry_after=retry)
+        if guest:
+            retry = self.guest_window.retry(now, cost, self.guest_budget)
+            if retry:
+                self.counts['guest_global_denied'] += 1
+                raise ReadDenied('目前訪客查詢量較大，請稍後再試', retry_after=retry)
+            self.guest_window.add(now, cost)
         self.global_window.add(now, cost)
         self.active += 1
 
@@ -177,13 +190,13 @@ class ResourceGuard:
                     self.bad_reads.clear()
 
     @contextmanager
-    def read(self, owner, path, query, payload=None, *, exempt_personal_budget=False):
+    def read(self, owner, path, query, payload=None, *, exempt_personal_budget=False, guest=False):
         cost = read_cost(path, query, payload)
         started = self.clock()
         with self.lock:
-            if not exempt_personal_budget:
-                self._charge(owner, cost, started)
-            self._reserve(started, cost)
+            if guest or not exempt_personal_budget:
+                self._charge(owner, cost, started, guest=guest)
+            self._reserve(started, cost, guest=guest)
         failed = False
         try:
             yield
@@ -198,7 +211,7 @@ class ResourceGuard:
         key = sha256(json.dumps([path, sorted(query.items())], ensure_ascii=False).encode()).hexdigest()
         cost, started = read_cost('/api/' + path, query), self.clock()
         with self.lock:
-            self._charge(owner, cost, started)
+            self._charge(owner, cost, started, guest=True)
             for expired in [k for k, row in self.cache.items() if row[0] <= started]:
                 self.cache_bytes -= len(self.cache.pop(expired)[1])
             cached = self.cache.get(key)
@@ -211,7 +224,7 @@ class ResourceGuard:
                 raise ReadDenied('相同查詢正在處理，請稍後再試', retry_after=2)
             self.inflight.add(key)
             try:
-                self._reserve(started, cost)
+                self._reserve(started, cost, guest=True)
             except BaseException:
                 self.inflight.discard(key)
                 raise
@@ -247,6 +260,7 @@ class ResourceGuard:
         with self.lock:
             now = self.clock()
             self.global_window.purge(now)
+            self.guest_window.purge(now)
             return {**self.counts, 'uptime_seconds': int(now - self.started),
                     'active_reads': self.active, 'concurrency_limit': self.concurrency,
                     'queued_reads': self.waiting, 'queue_limit': self.queue_capacity,
@@ -254,6 +268,8 @@ class ResourceGuard:
                     'cache_ttl_seconds': self.cache_ttl, 'minute_budget': self.minute_budget,
                     'hour_budget': self.hour_budget, 'global_budget': self.global_budget,
                     'global_cost_used': self.global_window.used,
+                    'guest_global_budget': self.guest_budget,
+                    'guest_global_cost_used': self.guest_window.used,
                     'cooldown_seconds': max(0, ceil(self.cooldown_until - now))}
 
 

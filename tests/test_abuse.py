@@ -97,7 +97,11 @@ class GuardHTTPTests(unittest.TestCase):
         self.stack = ExitStack()
         self.now = [0.0]
         self.stack.enter_context(patch('app.server.RESOURCES', ResourceGuard(clock=lambda:self.now[0])))
-        self.stack.enter_context(patch("app.server.LIMITER", SlidingWindow(clock=lambda: self.now[0])))
+        from app.abuse import ReadSessionHints
+        for name in ("LIMITER", "PRE_AUTH_LIMITER", "GUEST_LIMITER", "GUEST_ISSUE_LIMITER", "LOGIN_LIMITER",
+                     "AUTH_CONFIG_LIMITER", "AUTH_LOOKUPS"):
+            self.stack.enter_context(patch(f"app.server.{name}", SlidingWindow(clock=lambda: self.now[0])))
+        self.stack.enter_context(patch("app.server.READ_SESSION_HINTS", ReadSessionHints(clock=lambda: self.now[0])))
         self.auth = self.stack.enter_context(patch("app.server.current_user", side_effect=self.user))
         self.books = self.stack.enter_context(patch("app.server.list_books", return_value={"items": [], "total": 0}))
         self.preferences = self.stack.enter_context(patch("app.server.set_preferences", return_value={"ok": True}))
@@ -159,12 +163,39 @@ class GuardHTTPTests(unittest.TestCase):
                 self.assertEqual(self.request("/auth/google", headers={"Cookie": f"{SESSION_COOKIE}=fake{index}"})[0], 200)
             self.assertEqual(self.request("/auth/google", headers={"Cookie": f"{SESSION_COOKIE}=fake21"})[0], 429)
 
-    def test_rotating_invalid_cookie_has_global_auth_fuse(self):
-        from app.abuse import LIMITER as unused
+    def test_unverified_lookup_capacity_is_separate_from_verified_sessions(self):
         import app.server as server
-        for _ in range(400):
-            self.assertEqual(server.LIMITER.check("auth-lookup-budget", 400), 0)
-        self.assertEqual(self.request(headers={"Cookie": f"{SESSION_COOKIE}=new-invalid"})[0], 429)
+        self.assertEqual(self.request()[0], 200)
+        for _ in range(server.UNVERIFIED_LOOKUPS - 1):
+            self.assertEqual(server.AUTH_LOOKUPS.check("unverified", server.UNVERIFIED_LOOKUPS), 0)
+        self.auth.reset_mock()
+        self.assertEqual(self.request(headers={"Cookie": f"{SESSION_COOKIE}=new-session"})[0], 429)
+        self.auth.assert_not_called()
+        self.assertEqual(self.request()[0], 200)
+        self.auth.assert_called_once()
+
+    def test_occupied_pre_auth_table_leaves_verified_and_oauth_lanes_available(self):
+        from app import server
+        self.assertEqual(self.request()[0], 200)
+        server.PRE_AUTH_LIMITER.capacity = 1
+        status, _, _ = self.request(headers={"Cookie": f"{SESSION_COOKIE}=new-session"})
+        self.assertEqual(status, 429)
+        self.assertEqual(self.request()[0], 200)
+        with patch('app.server.read_allowlist_user_ids', return_value=frozenset({1})):
+            self.assertEqual(self.request()[0], 200)
+        _, guest_token = server.guest.issue()
+        with patch('app.guest.public_get', return_value={'items': []}):
+            self.assertEqual(self.request('/api/guest/books', headers={
+                'Cookie': f'{server.guest.COOKIE}={guest_token}',
+            })[0], 200)
+        with patch.object(Handler, "_start_google_login", lambda h: h._json({"login": True})):
+            self.assertEqual(self.request("/auth/google")[0], 200)
+
+    def test_public_auth_config_has_own_metadata_budget(self):
+        with patch.object(Handler, "_start_google_login", lambda h: h._json({"login": True})):
+            for _ in range(21):
+                self.assertEqual(self.request("/api/auth/config")[0], 200)
+            self.assertEqual(self.request("/auth/google")[0], 200)
         self.auth.assert_not_called()
 
     def test_query_is_rejected_before_database_work(self):

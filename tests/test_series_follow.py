@@ -360,7 +360,7 @@ class FollowedSeriesListTests(unittest.TestCase):
             h.responses = []
             h._json = lambda payload, status=200, cookies=None: h.responses.append((payload, int(status)))
             h._guard_request = lambda parsed, method, user=None: True
-            h._require_user = lambda: {"id": user_id, "role": "user", "csrf_token": "csrf", "general_audience": True}
+            h._require_user = lambda *_: {"id": user_id, "role": "user", "csrf_token": "csrf", "general_audience": True}
             h._require_csrf = lambda user: True
             return h
 
@@ -438,7 +438,7 @@ class FollowedSeriesListTests(unittest.TestCase):
             h.responses = []
             h._json = lambda payload, status=200, cookies=None: h.responses.append((payload, int(status)))
             h._guard_request = lambda parsed, method, user=None: True
-            h._require_user = lambda: {"id": user_id, "role": "user", "csrf_token": "csrf", "general_audience": True}
+            h._require_user = lambda *_: {"id": user_id, "role": "user", "csrf_token": "csrf", "general_audience": True}
             h._require_csrf = lambda user: True
             h.path = "/api/series/follow"
             h._body = lambda: body
