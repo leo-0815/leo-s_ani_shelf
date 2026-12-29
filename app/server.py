@@ -15,7 +15,8 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from .abuse import (
-    AUTH_CONFIG_LIMITER, AUTH_LOOKUPS, GUEST_ISSUE_LIMITER, GUEST_LIMITER, LIMITER, LOGIN_LIMITER, PRE_AUTH_LIMITER,
+    AUTH_CONFIG_LIMITER, AUTH_LOOKUPS, EMAIL_TEST_QUOTA, GUEST_ISSUE_LIMITER, GUEST_LIMITER,
+    LIMITER, LOGIN_LIMITER, PRE_AUTH_LIMITER,
     READ_SESSION_HINTS, UNVERIFIED_LOOKUPS, VERIFIED_LOOKUPS, RequestError,
     category, csv_cell, session_identity, validate_query,
 )
@@ -189,11 +190,36 @@ class Handler(BaseHTTPRequestHandler):
         self._rate_limited(bucket, retry)
         return False
 
-    def _rate_limited(self, bucket: str, retry: int) -> None:
+    def _rate_limited(
+        self,
+        bucket: str,
+        retry: int,
+        *,
+        message: str | None = None,
+        quota_scope: str | None = None,
+    ) -> None:
         self._retry_after = retry
         self.close_connection = True
-        self._json({"error": f"操作較頻繁，請等待 {retry} 秒後再試", "retry_after": retry,
-                    "rate_limit_bucket": bucket}, HTTPStatus.TOO_MANY_REQUESTS)
+        payload: dict[str, Any] = {
+            "error": message or f"操作較頻繁，請等待 {retry} 秒後再試",
+            "retry_after": retry,
+            "rate_limit_bucket": bucket,
+        }
+        if quota_scope:
+            payload["quota_scope"] = quota_scope
+        self._json(payload, HTTPStatus.TOO_MANY_REQUESTS)
+
+    @staticmethod
+    def _email_test_limit_message(scope: str, retry: int) -> str:
+        if scope == "user_daily":
+            return "今日測試信已達上限"
+        if scope == "global_hourly":
+            return "全站本小時測試信已達上限"
+        if scope == "global_daily":
+            return "全站今日測試信已達上限"
+        if scope == "user_capacity":
+            return "測試信請求較頻繁，請稍後再試"
+        return f"操作較頻繁，請等待 {retry} 秒後再試"
 
     def _guard_request(self, parsed: Any, method: str, user: dict | None = None) -> bool:
         bucket = category(parsed.path, method)
@@ -632,7 +658,14 @@ class Handler(BaseHTTPRequestHandler):
             elif parsed.path == "/api/notification-preferences":
                 self._json(set_notification_preferences(user_id, payload))
             elif parsed.path == "/api/notifications/test-email":
-                if not self._rate_check(f"email-test:{user_id}", "notification-test", 1):
+                retry, scope = EMAIL_TEST_QUOTA.check(user_id)
+                if retry:
+                    self._rate_limited(
+                        "notification-test",
+                        retry,
+                        message=self._email_test_limit_message(scope, retry),
+                        quota_scope=scope,
+                    )
                     return
                 settings = get_settings()
                 if settings.email_test_mode == "github_actions":

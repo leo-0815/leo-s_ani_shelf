@@ -9,7 +9,16 @@ from threading import Thread
 from unittest.mock import MagicMock, patch
 from urllib.parse import urlparse
 
-from app.abuse import ReadSessionHints, RequestError, SlidingWindow, category, csv_cell, session_identity, validate_query
+from app.abuse import (
+    ReadSessionHints,
+    RequestError,
+    SlidingWindow,
+    TestEmailQuota,
+    category,
+    csv_cell,
+    session_identity,
+    validate_query,
+)
 from app.auth import SESSION_COOKIE
 from app.server import Handler
 from app.resource_guards import ResourceGuard
@@ -86,6 +95,26 @@ class LimiterTests(unittest.TestCase):
         self.assertEqual(csv_cell(-20), -20)
         self.assertEqual(csv_cell("普通書名"), "普通書名")
 
+    def test_email_quota_is_atomic_and_memory_bounded(self):
+        now = [0.0]
+        quota = TestEmailQuota(
+            clock=lambda: now[0],
+            capacity=2,
+            cooldown_seconds=60,
+            user_daily_limit=3,
+            global_hourly_limit=5,
+            global_daily_limit=10,
+        )
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            results = list(pool.map(lambda _: quota.check(1)[0], range(30)))
+        self.assertEqual(results.count(0), 1)
+        self.assertEqual(quota.check(2), (0, ""))
+        self.assertEqual(quota.check(3), (60, "user_capacity"))
+        self.assertEqual(len(quota.users), 2)
+        now[0] = 86400.0
+        self.assertEqual(quota.check(3), (0, ""))
+        self.assertEqual(len(quota.users), 1)
+
 
 class QuietHandler(Handler):
     def log_message(self, *args):
@@ -101,6 +130,7 @@ class GuardHTTPTests(unittest.TestCase):
         for name in ("LIMITER", "PRE_AUTH_LIMITER", "GUEST_LIMITER", "GUEST_ISSUE_LIMITER", "LOGIN_LIMITER",
                      "AUTH_CONFIG_LIMITER", "AUTH_LOOKUPS"):
             self.stack.enter_context(patch(f"app.server.{name}", SlidingWindow(clock=lambda: self.now[0])))
+        self.stack.enter_context(patch("app.server.EMAIL_TEST_QUOTA", TestEmailQuota(clock=lambda: self.now[0])))
         self.stack.enter_context(patch("app.server.READ_SESSION_HINTS", ReadSessionHints(clock=lambda: self.now[0])))
         self.auth = self.stack.enter_context(patch("app.server.current_user", side_effect=self.user))
         self.books = self.stack.enter_context(patch("app.server.list_books", return_value={"items": [], "total": 0}))
@@ -242,6 +272,43 @@ class GuardHTTPTests(unittest.TestCase):
             self.assertEqual(self.request("/api/notifications/test-email", "POST", "{}",
                                          {"Cookie": f"{SESSION_COOKIE}=second"})[0], 200)
             self.assertEqual(send.call_count, 2)
+
+    def test_email_test_daily_and_global_limits_return_429_over_http(self):
+        quota = TestEmailQuota(
+            clock=lambda: self.now[0],
+            cooldown_seconds=60,
+            user_daily_limit=3,
+            global_hourly_limit=4,
+            global_daily_limit=5,
+        )
+        with patch("app.server.EMAIL_TEST_QUOTA", quota), patch(
+            "app.server.send_test_email", return_value={"ok": True}
+        ) as send:
+            for step in range(3):
+                self.now[0] = step * 60.0
+                self.assertEqual(self.request("/api/notifications/test-email", "POST", "{}")[0], 200)
+            self.now[0] = 180.0
+            status, headers, data = self.request("/api/notifications/test-email", "POST", "{}")
+            self.assertEqual(status, 429)
+            self.assertEqual(data["rate_limit_bucket"], "notification-test")
+            self.assertEqual(data["quota_scope"], "user_daily")
+            self.assertEqual(headers["Retry-After"], str(86400 - 180))
+
+            self.assertEqual(
+                self.request("/api/notifications/test-email", "POST", "{}",
+                             {"Cookie": f"{SESSION_COOKIE}=second"})[0],
+                200,
+            )
+            self.now[0] = 240.0
+            status, _, data = self.request(
+                "/api/notifications/test-email",
+                "POST",
+                "{}",
+                {"Cookie": f"{SESSION_COOKIE}=second"},
+            )
+            self.assertEqual(status, 429)
+            self.assertEqual(data["quota_scope"], "global_hourly")
+            self.assertEqual(send.call_count, 4)
 
     def test_health_probe_exempt_and_static_headers(self):
         with patch.object(Handler, "_health", lambda handler: handler._json({"ok": True})):

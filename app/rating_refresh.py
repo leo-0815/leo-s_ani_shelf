@@ -75,6 +75,25 @@ def refresh_recent_ratings(*, limit: int = DAILY_LIMIT, minutes: float = 10,
     return counts
 
 
+def rating_failure_summary(result: dict | None) -> str:
+    """Return a concise failure summary when the grading pass or any item errored."""
+    if not isinstance(result, dict):
+        return ""
+    if result.get("error"):
+        return str(result["error"])
+    errors = result.get("errors")
+    if isinstance(errors, list) and errors:
+        publishers: list[str] = []
+        for item in errors:
+            code = item.get("publisher") if isinstance(item, dict) else None
+            if code and str(code) not in publishers:
+                publishers.append(str(code))
+        if publishers:
+            return f"{'、'.join(publishers)}（共 {len(errors)} 筆錯誤）"
+        return f"共 {len(errors)} 筆錯誤"
+    return ""
+
+
 def main() -> None:
     import argparse
     import json
@@ -83,7 +102,10 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=DAILY_LIMIT)
     args = parser.parse_args()
     ensure_schema()
-    print(json.dumps(refresh_recent_ratings(limit=args.limit), ensure_ascii=False, indent=2))
+    result = refresh_recent_ratings(limit=args.limit)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    if rating_failure_summary(result):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

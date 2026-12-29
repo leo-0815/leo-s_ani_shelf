@@ -97,6 +97,95 @@ class ReadSessionHints:
             self.entries.pop(session_hash, None)
 
 
+EMAIL_TEST_COOLDOWN_SECONDS = 60
+EMAIL_TEST_USER_DAILY_LIMIT = 3
+EMAIL_TEST_GLOBAL_HOURLY_LIMIT = 10
+EMAIL_TEST_GLOBAL_DAILY_LIMIT = 30
+EMAIL_TEST_HOUR_SECONDS = 3600
+EMAIL_TEST_DAY_SECONDS = 86400
+
+
+class TestEmailQuota:
+    """Bounded, atomic per-user and site-wide quota for test-email sends."""
+
+    def __init__(
+        self,
+        clock=monotonic,
+        *,
+        capacity: int = 4096,
+        cooldown_seconds: int = EMAIL_TEST_COOLDOWN_SECONDS,
+        user_daily_limit: int = EMAIL_TEST_USER_DAILY_LIMIT,
+        global_hourly_limit: int = EMAIL_TEST_GLOBAL_HOURLY_LIMIT,
+        global_daily_limit: int = EMAIL_TEST_GLOBAL_DAILY_LIMIT,
+    ):
+        self.clock = clock
+        self.capacity = capacity
+        self.cooldown_seconds = cooldown_seconds
+        self.user_daily_limit = user_daily_limit
+        self.global_hourly_limit = global_hourly_limit
+        self.global_daily_limit = global_daily_limit
+        self.lock = Lock()
+        self.users: dict[int, deque[float]] = {}
+        self.global_events: deque[float] = deque()
+        self.last_cleanup = float("-inf")
+
+    def check(self, user_id: int) -> tuple[int, str]:
+        """Return (0, '') when allowed, otherwise (retry_after_seconds, scope)."""
+        with self.lock:
+            now = self.clock()
+            day_cutoff = now - EMAIL_TEST_DAY_SECONDS
+            hour_cutoff = now - EMAIL_TEST_HOUR_SECONDS
+            if now - self.last_cleanup >= 1:
+                self.users = {
+                    uid: queue
+                    for uid, queue in self.users.items()
+                    if queue and queue[-1] > day_cutoff
+                }
+                self.last_cleanup = now
+            while self.global_events and self.global_events[0] <= day_cutoff:
+                self.global_events.popleft()
+            user_queue = self.users.get(user_id)
+            if user_queue is not None:
+                while user_queue and user_queue[0] <= day_cutoff:
+                    user_queue.popleft()
+                if not user_queue:
+                    self.users.pop(user_id, None)
+                    user_queue = None
+
+            if self.user_daily_limit <= 0:
+                return max(1, self.cooldown_seconds), "user_daily"
+            if user_queue is not None:
+                if len(user_queue) >= self.user_daily_limit:
+                    return max(1, ceil(user_queue[0] + EMAIL_TEST_DAY_SECONDS - now)), "user_daily"
+                if self.cooldown_seconds > 0 and user_queue[-1] > now - self.cooldown_seconds:
+                    return max(1, ceil(user_queue[-1] + self.cooldown_seconds - now)), "user_cooldown"
+            elif len(self.users) >= self.capacity:
+                return max(1, self.cooldown_seconds), "user_capacity"
+
+            if self.global_daily_limit <= 0:
+                return max(1, self.cooldown_seconds), "global_daily"
+            if len(self.global_events) >= self.global_daily_limit:
+                return max(1, ceil(self.global_events[0] + EMAIL_TEST_DAY_SECONDS - now)), "global_daily"
+
+            if self.global_hourly_limit <= 0:
+                return max(1, self.cooldown_seconds), "global_hourly"
+            hourly_count = 0
+            oldest_in_hour: float | None = None
+            for ts in self.global_events:
+                if ts > hour_cutoff:
+                    if oldest_in_hour is None:
+                        oldest_in_hour = ts
+                    hourly_count += 1
+            if hourly_count >= self.global_hourly_limit and oldest_in_hour is not None:
+                return max(1, ceil(oldest_in_hour + EMAIL_TEST_HOUR_SECONDS - now)), "global_hourly"
+
+            if user_queue is None:
+                user_queue = self.users[user_id] = deque()
+            user_queue.append(now)
+            self.global_events.append(now)
+            return 0, ""
+
+
 LIMITER = SlidingWindow()
 PRE_AUTH_LIMITER = SlidingWindow()
 GUEST_LIMITER = SlidingWindow()
@@ -104,6 +193,7 @@ GUEST_ISSUE_LIMITER = SlidingWindow()
 LOGIN_LIMITER = SlidingWindow()
 AUTH_CONFIG_LIMITER = SlidingWindow(capacity=1)
 AUTH_LOOKUPS = SlidingWindow(capacity=2)
+EMAIL_TEST_QUOTA = TestEmailQuota()
 # Preserve the 400/minute aggregate DB bound, but reserve a lane for
 # recently verified sessions. A hint never replaces the DB check.
 UNVERIFIED_LOOKUPS = 100
