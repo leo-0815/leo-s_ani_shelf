@@ -12,6 +12,30 @@ Antigravity, Neon, and other contributors. Roles are assigned per task, not per
 tool. The same contributor can review someone else's work and implement an
 approved change, but cannot independently approve their own implementation.
 
+### Planning and release boundaries
+
+- Use [docs/ROADMAP.md](docs/ROADMAP.md) for user-approved PR sequencing,
+  ownership, dependencies, and progress. Keep unplanned ideas and historical
+  notes in `docs/future-work.md`. A roadmap entry is not authorization to
+  implement, publish, or deploy. Before assigning the next PR, distinguish
+  completed work, accepted findings, and findings still needing verification.
+- Define one independently reviewable scope per PR by default. Assign an
+  implementer and a different reviewer based on the task, environment, and
+  available access; neither platform owns a role by default. Record the
+  intended base, acceptance criteria, tests, and risks before editing. Use
+  an isolated branch/worktree from that base; preserve existing user changes.
+  Website changes target `cloud/deployment`; work specific to the local
+  edition uses the user-designated local base. Do not assume `main` is the
+  cloud release branch or push directly to either shared branch.
+- A release operator is whoever the user authorizes for that PR. Verify
+  the current head against the independent approval, relevant CI, and target
+  branch before merging. Merge, Render deployment, and scheduled GitHub
+  Actions execution are separate events; follow the user's actual scope and
+  verify each requested action. For high-risk changes (schema, production
+  data, environment, CI/CD, or deployment settings), verify explicit
+  authorization for the specific action; do not infer it from approval.
+  Record verified milestones in the roadmap when authorized to update it.
+
 ### Find and save handoffs
 
 - **On the same computer:** Use `logs/reviews/` in the primary AniShelf
@@ -29,7 +53,9 @@ approved change, but cannot independently approve their own implementation.
   remaining action. Use names such as
   `YYYY-MM-DD-pr80-review-1f22d48-antigravity.md`; preserve earlier reviews
   and other contributors' files. Link the saved report in your reply.
-  `logs/` is ignored by Git: do not force-add these reports.
+  `logs/` is ignored by Git: do not force-add these reports. For a local
+  PR review, use `logs/reviews/_TEMPLATE.md` if available, otherwise follow
+  the fields in this protocol. Do not overwrite previous rounds.
 - **Across local and Cloud:** A Cloud task cannot read that local directory
   or another agent's chat. For a PR, use its description, comments, and
   reviews as the shared record when authorized to post. Put the review
@@ -68,7 +94,8 @@ approved change, but cannot independently approve their own implementation.
 
 - Implement only the items the user authorized. Keep the report's per-finding
   verdicts separate from the implementation handoff. In the handoff, list the
-  changed files and behavior, tests run and skipped, remaining risks, and the
+  acceptance criteria and evidence for each, changed files and behavior,
+  tests run and skipped, remaining risks, and the
   PR link and head SHA when available. Opening a PR does not complete report
   review or independent PR review.
 - A different reviewer checks the actual PR diff against its base and verifies
@@ -83,7 +110,53 @@ approved change, but cannot independently approve their own implementation.
   to the user and attributable to their respective authors. Bring unresolved
   disagreements to the user; no contributor should settle them by silently
   changing the scope or shipping the change.
+- Separate blocking findings from optional suggestions. Focus on behavior,
+  scope, compatibility, security, data integrity, and test evidence, not
+  personal style preferences. Do not bypass tests or smuggle in optional
+  changes, dependencies, public API or schema changes beyond approved scope.
+- For a disputed finding, exchange evidence for at most two rounds. If still
+  unresolved (or a product or permission decision is needed sooner), stop
+  work on that item and report `[NEEDS USER DECISION]` with both positions,
+  options, and risks. This is a blocked state, not approval. If evidence is
+  merely unavailable, report the review as pending.
 - This protocol does not grant permission to push, open a PR, post a review
   to GitHub, merge, deploy, or use production data. Follow the user's
   authorization for each action. Do not copy credentials or private account
   data into a handoff, review, or PR.
+
+### Required completion records and relay prompts
+
+- **Every completed stage must leave a handoff, without waiting for a
+  reminder.** The agent that did the work records its own outcome:
+  planning saves the proposed or approved plan in the appropriate location;
+  implementation saves the changes, verification, and remaining actions;
+  review saves the actual verdict, evidence, blockers, and next action;
+  release saves the merged/deployed SHA and smoke-test results. Update a
+  roadmap milestone only when authorized and verified.
+- **A chat reply is not the only copy.** On the shared local checkout, save
+  the applicable Markdown record in `logs/reviews/`; a local reviewer must
+  save the review there as part of finishing, not ask for separate permission
+  by default. Preserve earlier records. If the user explicitly prohibits
+  all writes or the folder is inaccessible, give the report and disclose
+  that it was not saved. From Cloud, use the authorized GitHub PR record;
+  if posting is not authorized or unavailable, save to the task workspace
+  and return a shareable copy or paste-ready text. Say which side can read
+  the artifact; never claim that the other agent can see a private chat.
+- **End the handoff reply with a ready-to-paste, neutral prompt for the next
+  person or agent**, and include the saved report or PR reference. Name
+  the recipient's role, scope, evidence location, and base/head SHA. If
+  uncommitted, label it a worktree snapshot, give its base SHA and path, and
+  do not present it as approval of a future commit. If blocked, make the
+  prompt request the decision or missing evidence, not action beyond scope.
+  Do not ask the recipient to rubber-stamp a result or assume the prompt
+  itself grants permission or starts work automatically.
+
+- **To review:** “Review PR #<n> at <head SHA> against <base>. Check the
+  diff, acceptance criteria, and relevant tests. Report blockers and give a
+  SHA-bound verdict. Do not change code or merge.”
+- **To revise:** “For PR #<n> at <reviewed SHA>, address the authorized
+  blockers in <review reference>. Report tests and the new head. Publish
+  only if authorized; return the new SHA for independent review.”
+- **To release or escalate:** “At <SHA>, the evidence and decision needed
+  are <reference>. Confirm the permitted action before proceeding.” Approval
+  never starts the next roadmap item automatically.
