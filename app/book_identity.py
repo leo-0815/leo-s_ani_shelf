@@ -150,7 +150,8 @@ def resolve_alias(cursor: Any, publisher_id: int, key: str) -> dict[str, Any] | 
     return row
 
 
-def remember_alias(cursor: Any, publisher_id: int, book_id: int, data: dict[str, Any], method: str) -> None:
+def remember_alias(cursor: Any, publisher_id: int, book_id: int, data: dict[str, Any], method: str,
+                   *, source_kind: str | None = None) -> None:
     cursor.execute("SELECT book_id FROM book_source_aliases WHERE publisher_id = %s AND alias_key = %s FOR UPDATE",
                    (publisher_id, data["source_key"]))
     alias = cursor.fetchone()
@@ -161,7 +162,7 @@ def remember_alias(cursor: Any, publisher_id: int, book_id: int, data: dict[str,
     cursor.execute(
         "INSERT INTO book_source_aliases (publisher_id, alias_key, book_id, source_kind, match_method) "
         "VALUES (%s, %s, %s, %s, %s)",
-        (publisher_id, data["source_key"], book_id, chingwin_source_kind(data), method),
+        (publisher_id, data["source_key"], book_id, source_kind or chingwin_source_kind(data), method),
     )
 
 

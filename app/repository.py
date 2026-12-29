@@ -85,7 +85,7 @@ def upsert_book(record: BookRecord, *, change_origin: str = "crawler") -> str:
     with transaction() as connection:
         publisher_id = get_publisher_id(connection, record.publisher_code)
         with connection.cursor() as cursor:
-            if record.publisher_code == "chingwin":
+            if record.publisher_code in {"chingwin", "tongli"}:
                 # Serialize this publisher's identity lookup + insert, including
                 # concurrent crawler and catalog-sync uploads with different keys.
                 cursor.execute("SELECT id FROM publishers WHERE id = %s FOR UPDATE", (publisher_id,))
@@ -115,16 +115,27 @@ def upsert_book(record: BookRecord, *, change_origin: str = "crawler") -> str:
                                       and (chingwin_source_kind(existing) != "product"
                                            or chingwin_product_id(existing) == chingwin_product_id(data)))
             if existing is None and record.publisher_code == "tongli":
-                existing = _find_tongli_matching_row(cursor, publisher_id, data)
-                if existing is not None and _is_tongli_schedule(data):
+                from .book_identity import compatible, remember_alias, resolve_alias
+
+                schedule = _is_tongli_schedule(data)
+                if schedule:
+                    existing = resolve_alias(cursor, publisher_id, record.source_key)
+                    if existing is not None and not compatible(existing, data):
+                        raise ValueError("東立排程對應的卷次、版本或書號不符，需人工確認")
+                if existing is None:
+                    existing = _find_tongli_matching_row(cursor, publisher_id, data)
+                    if existing is not None:
+                        # Keep the plan key even after the BD key becomes canonical.
+                        remember_alias(cursor, publisher_id, int(existing["id"]),
+                                       data if schedule else existing, "unique_identity",
+                                       source_kind="schedule")
+                if existing is not None and schedule:
                     cursor.execute(
                         "UPDATE books SET last_seen_at = CURRENT_TIMESTAMP WHERE id = %s",
                         (existing["id"],),
                     )
                     return "unchanged"
-                migrate_source_key = (
-                    existing is not None and not _is_tongli_schedule(data)
-                )
+                migrate_source_key = existing is not None
             if existing is None:
                 columns = ", ".join(("publisher_id", "source_key", *BOOK_FIELDS))
                 placeholders = ", ".join(["%s"] * (2 + len(BOOK_FIELDS)))
@@ -424,31 +435,35 @@ def _find_tongli_matching_row(
     """Join undated official plans to the eventual stable BD product record."""
     cursor.execute(
         "SELECT * FROM books WHERE publisher_id = %s AND media_type = %s "
-        "AND (normalized_title = %s OR "
-        "(series_key = %s AND COALESCE(volume_label, '') = COALESCE(%s, ''))) "
+        "AND edition_type = %s AND (normalized_title = %s OR "
+        "(series_key = %s AND volume_label <> '' AND volume_label = %s)) "
         "FOR UPDATE",
         (
             publisher_id,
             data["media_type"],
+            data["edition_type"],
             data["normalized_title"],
             data.get("series_key"),
             data.get("volume_label"),
         ),
     )
+    from .book_identity import compatible
     candidates = cursor.fetchall()
+    stable = [row for row in candidates if not str(row.get("source_key") or "").startswith("planned:")]
     if _is_tongli_schedule(data):
-        stable = [
-            row
-            for row in candidates
-            if not str(row.get("source_key") or "").startswith("planned:")
-        ]
-        return stable[0] if len(stable) == 1 else None
+        matches = [row for row in stable if compatible(row, data)]
+        return matches[0] if len(matches) == 1 else None
     planned = [
         row
         for row in candidates
-        if str(row.get("source_key") or "").startswith("planned:")
+        if str(row.get("source_key") or "").startswith("planned:") and compatible(row, data)
     ]
-    return planned[0] if len(planned) == 1 else None
+    if len(planned) != 1:
+        return None
+    # A leftover plan might already belong to a known SKU. Compare the known
+    # product against the plan, not the incoming SKU: the two SKUs themselves
+    # can have different ISBNs while an ISBN-less plan could describe either.
+    return None if any(compatible(row, planned[0]) for row in stable) else planned[0]
 
 
 def list_books(
