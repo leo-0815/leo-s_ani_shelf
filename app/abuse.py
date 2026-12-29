@@ -74,16 +74,16 @@ class ReadSessionHints:
         self.lock = Lock()
         self.entries: OrderedDict[str, tuple[int, float]] = OrderedDict()
 
-    def known(self, session_hash: str, allowlist: frozenset[int]) -> bool:
+    def known(self, session_hash: str, allowlist: frozenset[int] | None = None) -> bool:
         with self.lock:
             hint = self.entries.get(session_hash)
             if hint is None:
                 return False
             user_id, expires = hint
-            if expires <= self.clock() or user_id not in allowlist:
+            if expires <= self.clock():
                 self.entries.pop(session_hash, None)
                 return False
-            return True
+            return allowlist is None or user_id in allowlist
 
     def remember(self, session_hash: str, user_id: int) -> None:
         with self.lock:
@@ -98,10 +98,22 @@ class ReadSessionHints:
 
 
 LIMITER = SlidingWindow()
+PRE_AUTH_LIMITER = SlidingWindow()
+GUEST_LIMITER = SlidingWindow()
+GUEST_ISSUE_LIMITER = SlidingWindow()
+LOGIN_LIMITER = SlidingWindow()
+AUTH_CONFIG_LIMITER = SlidingWindow(capacity=1)
+AUTH_LOOKUPS = SlidingWindow(capacity=2)
+# Preserve the 400/minute aggregate DB bound, but reserve a lane for
+# recently verified sessions. A hint never replaces the DB check.
+UNVERIFIED_LOOKUPS = 100
+VERIFIED_LOOKUPS = 300
 READ_SESSION_HINTS = ReadSessionHints()
 
 
 def category(path: str, method: str) -> str:
+    if path == "/api/auth/config" and method == "GET":
+        return "metadata"
     if path.startswith("/auth/") or path.startswith("/api/auth/"):
         return "auth"
     if path.startswith("/api/notifications/test-"):

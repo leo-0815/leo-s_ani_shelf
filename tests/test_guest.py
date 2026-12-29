@@ -90,7 +90,11 @@ class GuestHTTPTests(unittest.TestCase):
         self.stack = ExitStack()
         self.now = [0.0]
         self.stack.enter_context(patch('app.server.RESOURCES', ResourceGuard(clock=lambda:self.now[0])))
-        self.stack.enter_context(patch('app.server.LIMITER', SlidingWindow(clock=lambda:self.now[0])))
+        for name in ('LIMITER', 'PRE_AUTH_LIMITER', 'GUEST_LIMITER', 'GUEST_ISSUE_LIMITER', 'LOGIN_LIMITER',
+                     'AUTH_CONFIG_LIMITER', 'AUTH_LOOKUPS'):
+            self.stack.enter_context(patch(f'app.server.{name}', SlidingWindow(clock=lambda:self.now[0])))
+        from app.abuse import ReadSessionHints
+        self.stack.enter_context(patch('app.server.READ_SESSION_HINTS', ReadSessionHints(clock=lambda:self.now[0])))
         self.auth = self.stack.enter_context(patch('app.server.current_user', return_value=None))
         self.public = self.stack.enter_context(patch('app.guest.public_get', return_value={'items': []}))
         self.resolve = self.stack.enter_context(patch('app.guest.resolve_series', return_value={'items': []}))

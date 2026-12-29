@@ -16,7 +16,7 @@ class CollectionRouteTests(unittest.TestCase):
         h.path=path
         h.headers={}
         h._json=MagicMock()
-        h._require_user=lambda:{"id":42}
+        h._require_user=lambda *_:{"id":42}
         h._require_csrf=lambda user:True
         return h
 

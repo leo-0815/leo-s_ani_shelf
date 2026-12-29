@@ -125,6 +125,6 @@ class HomeRouteTests(unittest.TestCase):
         handler = object.__new__(Handler)
         handler.path = "/api/home"
         handler.headers = {}
-        handler._require_user = lambda: None
+        handler._require_user = lambda *_: None
         handler.do_GET()
         snapshot.assert_not_called()
