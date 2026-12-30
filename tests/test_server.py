@@ -26,7 +26,7 @@ class ServerInstanceTests(unittest.TestCase):
         second = _database_health(settings)
 
         self.assertEqual(first, second)
-        self.assertTrue(first[0])
+        self.assertIs(first, True)
         ping.assert_called_once_with()
 
     def test_database_health_retries_failure_after_short_ttl(self) -> None:
@@ -46,10 +46,34 @@ class ServerInstanceTests(unittest.TestCase):
             cached = _database_health(settings)
             recovered = _database_health(settings)
 
-        self.assertFalse(first[0])
+        self.assertIs(first, False)
         self.assertEqual(first, cached)
-        self.assertTrue(recovered[0])
+        self.assertIs(recovered, True)
         self.assertEqual(ping.call_count, 2)
+
+    def test_public_health_exposes_only_readiness_fields(self) -> None:
+        handler = Handler.__new__(Handler)
+        handler._json = MagicMock()
+        _clear_health_cache()
+        self.addCleanup(_clear_health_cache)
+        with patch("app.server.get_settings", return_value=MagicMock(database_configured=True, health_cache_seconds=20)), patch(
+            "app.server.ping", return_value={"version": "private-version", "database_name": "private-db"},
+        ):
+            handler._health()
+        handler._json.assert_called_once_with({"ok": True, "configured": True})
+
+    def test_public_health_returns_generic_errors_without_driver_details(self) -> None:
+        handler = Handler.__new__(Handler)
+        handler._json = MagicMock()
+        _clear_health_cache()
+        self.addCleanup(_clear_health_cache)
+        with patch("app.server.get_settings", return_value=MagicMock(database_configured=True, health_cache_seconds=20)), patch(
+            "app.server.ping", side_effect=OSError("private-db and private credentials"),
+        ):
+            handler._health()
+        payload, code = handler._json.call_args.args
+        self.assertEqual(code, 503)
+        self.assertEqual(payload, {"ok": False, "configured": True, "message": "資料庫暫時無法連線"})
 
 
 class ServerAuthorizationTests(unittest.TestCase):

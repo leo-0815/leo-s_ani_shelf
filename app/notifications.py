@@ -520,14 +520,14 @@ def post_email(
     plain_body: str,
     html_body: str,
 ) -> None:
-    message = EmailMessage()
-    message["From"] = settings.email_from
-    message["To"] = recipient
-    message["Subject"] = subject
-    message.set_content(plain_body)
-    message.add_alternative(html_body, subtype="html")
-    context = ssl.create_default_context()
     try:
+        message = EmailMessage()
+        message["From"] = settings.email_from
+        message["To"] = recipient
+        message["Subject"] = subject
+        message.set_content(plain_body)
+        message.add_alternative(html_body, subtype="html")
+        context = ssl.create_default_context()
         if settings.smtp_port == 465 and not settings.smtp_starttls:
             client: Any = smtplib.SMTP_SSL(
                 settings.smtp_host,
@@ -544,8 +544,14 @@ def post_email(
                 client.ehlo()
             client.login(settings.smtp_username, settings.smtp_password)
             client.send_message(message)
-    except (OSError, smtplib.SMTPException) as exc:
-        raise NotificationError(f"SMTP email delivery failed: {exc}") from exc
+    except (OSError, smtplib.SMTPException, ValueError) as exc:
+        # SMTP replies may contain recipient addresses or authentication details.
+        codes = [getattr(exc, "smtp_code", None)]
+        if isinstance(exc, smtplib.SMTPRecipientsRefused):
+            codes = [reply[0] for reply in exc.recipients.values()]
+        safe_codes = sorted({code for code in codes if isinstance(code, int) and 400 <= code <= 599})
+        suffix = f"; status {', '.join(map(str, safe_codes))}" if safe_codes else ""
+        raise NotificationError(f"SMTP email delivery failed: {type(exc).__name__}{suffix}") from None
 
 
 def send_test_email(

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
+import re
 import threading
-import traceback
 from datetime import datetime, timedelta
 from typing import Any, Iterable
 
@@ -32,6 +32,16 @@ SOURCES = {
     "egmanga": EgMangaSource,
 }
 _job_lock = threading.Lock()
+
+
+def _http_status_note(diagnostics: Iterable[str]) -> str:
+    # Extract only status numbers; never persist upstream bodies, URLs or
+    # exception text as a job or publisher diagnostic.
+    codes = sorted({
+        code for diagnostic in diagnostics
+        for code in re.findall(r"\bHTTP(?: Error)?\s+([45]\d{2})\b", str(diagnostic))
+    })
+    return f"（HTTP {', '.join(codes)}）" if codes else ""
 
 
 def create_job(
@@ -155,7 +165,7 @@ def _run_job(
                     from .chingwin_local_import import import_saved_history
 
                     saved = import_saved_history(
-                        lambda records: _write_records(source, records, totals, messages), messages,
+                        lambda records: _write_records(source, records, totals, messages), [],
                     )
                     totals["discovered"] += saved["discovered"]
                     totals["errors"] += saved["file_errors"]
@@ -187,16 +197,12 @@ def _run_job(
                         )
                         source_errors += batch_write_errors
                         if batch_write_errors:
-                            raise RuntimeError(
-                                f"{source.name} 本批有 {batch_write_errors} 筆寫入失敗，"
-                                "保留目前斷點供下次重試"
-                            )
+                            messages.append(f"{source.name} 本批有 {batch_write_errors} 筆寫入失敗，保留目前斷點供下次重試")
+                            raise RuntimeError()
                         batch_fetch_errors = int((checkpoint or {}).get("error_count", 0))
                         if mode == "backfill" and batch_fetch_errors:
-                            raise RuntimeError(
-                                f"{source.name} 本批有 {batch_fetch_errors} 個頁面下載失敗，"
-                                "保留目前斷點供下次重試"
-                            )
+                            messages.append(f"{source.name} 本批有 {batch_fetch_errors} 個頁面下載失敗，保留目前斷點供下次重試")
+                            raise RuntimeError()
                         source.commit_batch(checkpoint)
                         _update_job_progress(job_id, totals)
                 else:
@@ -208,24 +214,22 @@ def _run_job(
                     source_discovered = len(records)
                     totals["discovered"] += len(records)
                     source_errors += _write_records(source, records, totals, messages)
-                fetch_errors = len(getattr(source, "errors", []))
+                fetch_diagnostics = getattr(source, "errors", [])
+                fetch_errors = len(fetch_diagnostics)
                 skipped = int(getattr(source, "skipped_count", 0))
                 totals["errors"] += fetch_errors
                 totals["skipped"] += skipped
-                for advisory in getattr(source, "advisories", [])[-10:]:
-                    message = f"{source.name} 需留意：{advisory}"
+                advisories = getattr(source, "advisories", [])
+                if advisories:
+                    message = f"{source.name} 有 {len(advisories)} 項提示{_http_status_note(advisories)}"
                     messages.append(message)
                     print(message, flush=True)
                 if fetch_errors:
-                    messages.extend(
-                        f"{source.name} 下載失敗：{message}"
-                        for message in getattr(source, "errors", [])[-10:]
-                    )
+                    messages.append(f"{source.name} 有 {fetch_errors} 個頁面下載失敗{_http_status_note(fetch_diagnostics)}")
                 if source_errors:
                     _mark_source(code, f"有 {source_errors} 筆資料寫入失敗")
                 elif fetch_errors:
-                    _mark_source(code, getattr(source, "schedule_error", None)
-                                 or f"有 {fetch_errors} 個商品頁下載失敗")
+                    _mark_source(code, f"有 {fetch_errors} 個頁面下載失敗{_http_status_note(fetch_diagnostics)}")
                 else:
                     save_sync_state(
                         code,
@@ -242,14 +246,15 @@ def _run_job(
             except ChingwinCloudPaused as exc:
                 errors = getattr(source, "errors", [])
                 totals["errors"] += len(errors)
-                messages.extend(f"{source.name} 下載失敗：{error}" for error in errors[-3:])
-                message = str(exc)
+                if errors:
+                    messages.append(f"{source.name} 有 {len(errors)} 個頁面下載失敗{_http_status_note(errors)}")
+                message = f"{source.name} 本輪雲端更新暫停{_http_status_note([str(exc)])}"
                 messages.append(message)
                 _mark_source(code, message)
                 print(message, flush=True)
             except Exception as exc:
                 totals["errors"] += 1
-                message = f"{source.name}：{exc}"
+                message = f"{source.name} 更新失敗（{type(exc).__name__}）"
                 messages.append(message)
                 _mark_source(code, message)
                 if mode == "backfill":
@@ -260,7 +265,7 @@ def _run_job(
         status = "completed" if totals["errors"] == 0 else "partial"
         _finish_job(job_id, status, totals, "\n".join(messages[-10:]))
     except Exception as exc:
-        _finish_job(job_id, "failed", totals, f"{exc}\n{traceback.format_exc(limit=3)}")
+        _finish_job(job_id, "failed", totals, f"更新工作失敗（{type(exc).__name__}）")
     finally:
         _job_lock.release()
 
@@ -276,16 +281,19 @@ def _refresh_known_releases(source: Any, totals: dict[str, int], messages: list[
         print(summary, flush=True)
         messages.append(summary)
         if result["errors"]:
-            messages.extend(result["errors"][-3:])
-            _mark_source(source.code, "\n".join(result["errors"][-3:]))
+            message = f"{source.name} 日期回查失敗 {len(result['errors'])} 筆{_http_status_note(result['errors'])}"
+            messages.append(message)
+            _mark_source(source.code, message)
         if result.get("access_paused"):
-            messages.append(result["access_paused"])
-            _mark_source(source.code, result["access_paused"])
-            print(result["access_paused"], flush=True)
+            message = f"{source.name} 日期回查暫停{_http_status_note([result['access_paused']])}"
+            messages.append(message)
+            _mark_source(source.code, message)
+            print(message, flush=True)
     except Exception as exc:
         totals["errors"] += 1
-        messages.append(f"{source.name} 日期回查失敗：{exc}")
-        _mark_source(source.code, str(exc))
+        message = f"{source.name} 日期回查失敗（{type(exc).__name__}）"
+        messages.append(message)
+        _mark_source(source.code, message)
 
 
 def _write_records(
@@ -308,11 +316,7 @@ def _write_records(
         except Exception as exc:
             totals["errors"] += 1
             errors += 1
-            messages.append(
-                f"{source.name} 寫入失敗 "
-                f"({getattr(record, 'source_key', '?')} / "
-                f"{getattr(record, 'title', '?')})：{exc}"
-            )
+            messages.append(f"{source.name} 書目寫入失敗（{type(exc).__name__}）")
             if getattr(source, "record_product_failure", None):
                 source.record_product_failure(record.source_url, str(exc), record)
     return errors
@@ -403,6 +407,9 @@ def get_job(job_id: int | None = None) -> dict[str, Any] | None:
             row = cursor.fetchone()
     if not row:
         return None
+    if "Traceback (most recent call last):" in (row.get("message") or ""):
+        # Do not replay a historical raw traceback through the UI, JSON or Discord.
+        row["message"] = "歷史更新失敗（已隱藏詳細錯誤）"
     for key, value in list(row.items()):
         if isinstance(value, datetime):
             row[key] = value.isoformat()
