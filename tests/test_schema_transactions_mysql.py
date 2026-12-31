@@ -430,3 +430,547 @@ class SchemaAndTransactionsMySQLTests(unittest.TestCase):
         second_preview = guest_import.migrate(user_id, payload, apply=False)
         self.assertEqual(second_preview["summary"]["new"], 0)
         self.assertEqual(second_preview["summary"]["existing"], 4)
+
+    def test_release_checked_at_advance_writes_catalog_change_and_unblocks_sync_peer(self):
+        from dataclasses import replace
+        from datetime import datetime
+        from app.catalog_sync import ingest_catalog_books
+        from app.db import transaction
+        from app.models import BookRecord, SYNC_HASH_VERSION, catalog_sync_hash
+        from app.release_display import release_display
+        from app.repository import catalog_change_feed, catalog_manifest, upsert_book
+
+        initial = BookRecord(
+            publisher_code="kadokawa",
+            source_key="sync-release-check-1",
+            title="確認日期同步測試 (1)",
+            series_title="確認日期同步測試",
+            volume_label="1",
+            media_type="novel",
+            author="測試作者",
+            release_date=date(2026, 12, 28),
+            release_precision="day",
+            release_status="available",
+            release_date_source="product",
+            release_checked_at=datetime(2026, 12, 20, 0, 0, 0),
+            source_url="https://www.kadokawa.com.tw/products/sync-release-check-1",
+        )
+        self.assertEqual(upsert_book(initial), "inserted")
+        before_manifest = catalog_manifest(0, 50)["items"]
+        self.assertEqual(len(before_manifest), 1)
+        self.assertEqual(before_manifest[0]["sync_hash_version"], SYNC_HASH_VERSION)
+        before_sync_hash = before_manifest[0]["sync_hash"]
+        before_source_hash = before_manifest[0]["source_hash"]
+        before_feed = catalog_change_feed(0, 50)
+        before_change_id = before_feed["next_after_change_id"]
+        self.assertEqual(
+            release_display(before_feed["items"][-1], now=datetime(2026, 12, 28, 12, 0))["release_display_status"],
+            "pending_confirmation",
+        )
+
+        # Product page confirms the same release date on release day with a newer release_checked_at.
+        confirmed = replace(initial, release_checked_at=datetime(2026, 12, 28, 2, 0, 0))
+        self.assertEqual(upsert_book(confirmed), "unchanged")
+
+        after_manifest = catalog_manifest(0, 50)["items"]
+        self.assertEqual(after_manifest[0]["sync_hash_version"], 1)
+        self.assertEqual(after_manifest[0]["sync_hash"], before_sync_hash)
+        self.assertEqual(after_manifest[0]["source_hash"], before_source_hash)
+        self.assertEqual(catalog_sync_hash(confirmed.prepared()), before_sync_hash)
+
+        delta_feed = catalog_change_feed(before_change_id, 50)
+        self.assertEqual(len(delta_feed["items"]), 1)
+        delta_item = delta_feed["items"][0]
+        self.assertEqual(delta_item["change_type"], "updated")
+        self.assertEqual(delta_item["change_origin"], "crawler")
+        self.assertEqual(delta_item["changed_fields"], "release_checked_at")
+        self.assertEqual(delta_item["release_checked_at"], "2026-12-28T02:00:00")
+        self.assertEqual(
+            release_display(delta_item, now=datetime(2026, 12, 28, 12, 0))["release_display_status"],
+            "date_confirmed",
+        )
+
+        # Re-applying the same timestamp via sync upload is a no-op with no extra change feed churn.
+        ingest_result = ingest_catalog_books([delta_item])
+        self.assertEqual(ingest_result["accepted"], 1)
+        self.assertEqual(ingest_result["unchanged"], 1)
+        self.assertEqual(catalog_change_feed(delta_feed["next_after_change_id"], 50)["items"], [])
+
+        # Simulate a stale peer still at 2026-12-20 receiving delta_item via sync_upload.
+        with transaction() as conn, conn.cursor() as cur:
+            cur.execute(
+                "UPDATE books SET release_checked_at = %s WHERE source_key = %s",
+                (datetime(2026, 12, 20, 0, 0, 0), "sync-release-check-1"),
+            )
+        peer_result = ingest_catalog_books([delta_item])
+        self.assertEqual(peer_result["accepted"], 1)
+        with transaction() as conn, conn.cursor() as cur:
+            cur.execute("SELECT * FROM books WHERE source_key = %s", ("sync-release-check-1",))
+            synced_row = cur.fetchone()
+        self.assertEqual(synced_row["release_checked_at"], datetime(2026, 12, 28, 2, 0, 0))
+        self.assertEqual(
+            release_display(synced_row, now=datetime(2026, 12, 28, 12, 0))["release_display_status"],
+            "date_confirmed",
+        )
+
+    def test_rebuild_book_metadata_atomic_rollback_and_followed_series_preservation(self):
+        from contextlib import contextmanager
+        from datetime import datetime
+        from app import repository
+        from app.db import transaction
+        from app.models import BookRecord, SYNC_HASH_VERSION, book_content_hash, catalog_sync_hash
+        from app.repository import catalog_manifest, list_series, rebuild_book_metadata, upsert_book
+
+        with transaction() as conn, conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO users (provider, provider_subject, email, display_name, role, is_active) "
+                "VALUES ('google', 'sub-reindex-1', 'reindex@example.test', 'Reindex User', 'user', TRUE)"
+            )
+            user_id = cur.lastrowid
+            cur.execute("SELECT code, id FROM publishers WHERE code IN ('tongli', 'kadokawa')")
+            pub_ids = {row["code"]: int(row["id"]) for row in cur.fetchall()}
+
+        tongli_book = BookRecord(
+            publisher_code="tongli",
+            source_key="IC8801",
+            title="航海王 (108)",
+            series_title="ONE PIECE～航海王～",
+            volume_label="108",
+            media_type="manga",
+            author="尾田榮一郎",
+            release_date=date(2026, 8, 1),
+            release_precision="day",
+            source_url="https://www.tongli.com.tw/BooksDetail.aspx?BD=IC8801",
+        )
+        kadokawa_book = BookRecord(
+            publisher_code="kadokawa",
+            source_key="KADO8801",
+            title="奇幻舊名 (3) 特裝版",
+            series_title="奇幻舊名",
+            volume_label="3",
+            edition_type="special",
+            media_type="novel",
+            author="作者甲",
+            release_date=date(2026, 9, 1),
+            release_precision="day",
+            source_url="https://www.kadokawa.com.tw/products/KADO8801",
+        )
+        self.assertEqual(upsert_book(tongli_book), "inserted")
+        self.assertEqual(upsert_book(kadokawa_book), "inserted")
+
+        with transaction() as conn, conn.cursor() as cur:
+            # Simulate pre-reindex legacy book metadata + stale source_hash + custom approved alias.
+            cur.execute(
+                "UPDATE books SET series_title = '航海王', series_key = '航海王', "
+                "volume_label = NULL, edition_type = 'standard', source_hash = %s "
+                "WHERE source_key = 'IC8801'",
+                ("1" * 64,),
+            )
+            cur.execute(
+                "INSERT INTO series_aliases "
+                "(publisher_id, alias_key, canonical_title, canonical_key, match_method, confidence, approved) "
+                "VALUES (%s, '奇幻舊名', '奇幻正式名', '奇幻正式名', 'manual', 100, TRUE)",
+                (pub_ids["kadokawa"],),
+            )
+            cur.execute(
+                "UPDATE books SET series_key = '奇幻舊名', volume_label = NULL, "
+                "edition_type = 'standard', source_hash = %s WHERE source_key = 'KADO8801'",
+                ("2" * 64,),
+            )
+            # Followed series rows:
+            # 1) TongLi legacy key (scope='all', earlier created_at) colliding with canonical key (scope='future').
+            # 2) Kadokawa alias key (scope='all').
+            cur.execute(
+                "INSERT INTO followed_series "
+                "(user_id, publisher_id, series_title, normalized_series, follow_scope, media_type, created_at) "
+                "VALUES "
+                "(%s, %s, '航海王', '航海王', 'all', 'manga', '2026-01-01 00:00:00'), "
+                "(%s, %s, 'ONE PIECE～航海王～', 'onepiece航海王', 'future', 'manga', '2026-06-01 00:00:00'), "
+                "(%s, %s, '奇幻舊名', '奇幻舊名', 'all', 'novel', '2026-02-01 00:00:00')",
+                (
+                    user_id, pub_ids["tongli"],
+                    user_id, pub_ids["tongli"],
+                    user_id, pub_ids["kadokawa"],
+                ),
+            )
+            cur.execute("SELECT COUNT(*) AS n FROM catalog_changes")
+            changes_before = cur.fetchone()["n"]
+
+        # Part 1: Force failure during followed_series migration and verify full atomic rollback.
+        class _FailingFollowCursor:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return self._inner.__exit__(*exc)
+
+            def execute(self, sql, params=None):
+                if "DELETE FROM followed_series" in sql:
+                    raise RuntimeError("force reindex rollback")
+                return self._inner.execute(sql, params) if params is not None else self._inner.execute(sql)
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        class _FailingFollowConnection:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def cursor(self):
+                return _FailingFollowCursor(self._inner.cursor())
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        @contextmanager
+        def failing_tx():
+            with transaction() as conn:
+                yield _FailingFollowConnection(conn)
+
+        with patch.object(repository, "transaction", failing_tx):
+            with self.assertRaisesRegex(RuntimeError, "force reindex rollback"):
+                rebuild_book_metadata()
+
+        with transaction() as conn, conn.cursor() as cur:
+            cur.execute("SELECT source_key, series_key, source_hash FROM books ORDER BY source_key")
+            rolled_books = {r["source_key"]: (r["series_key"], r["source_hash"]) for r in cur.fetchall()}
+            self.assertEqual(rolled_books["IC8801"], ("航海王", "1" * 64))
+            self.assertEqual(rolled_books["KADO8801"], ("奇幻舊名", "2" * 64))
+            cur.execute("SELECT COUNT(*) AS n FROM catalog_changes")
+            self.assertEqual(cur.fetchone()["n"], changes_before)
+            cur.execute(
+                "SELECT normalized_series, follow_scope FROM followed_series "
+                "WHERE user_id = %s ORDER BY publisher_id, normalized_series",
+                (user_id,),
+            )
+            self.assertEqual(len(cur.fetchall()), 3)
+
+        # Part 2: Run rebuild_book_metadata() normally and verify books, source_hash,
+        # catalog_changes, sync hash v1, and followed_series all stay consistent.
+        reindexed_count = rebuild_book_metadata()
+        self.assertEqual(reindexed_count, 2)
+
+        with transaction() as conn, conn.cursor() as cur:
+            cur.execute("SELECT b.*, p.code AS publisher_code FROM books b JOIN publishers p ON p.id = b.publisher_id")
+            books_by_key = {r["source_key"]: r for r in cur.fetchall()}
+
+            ic = books_by_key["IC8801"]
+            self.assertEqual(ic["series_title"], "ONE PIECE～航海王～")
+            self.assertEqual(ic["series_key"], "onepiece航海王")
+            self.assertEqual(ic["volume_label"], "108")
+            self.assertEqual(ic["edition_type"], "standard")
+            self.assertEqual(ic["source_hash"], tongli_book.prepared()["source_hash"])
+
+            kd = books_by_key["KADO8801"]
+            self.assertEqual(kd["series_title"], "奇幻舊名")
+            self.assertEqual(kd["series_key"], "奇幻正式名")
+            self.assertEqual(kd["volume_label"], "3")
+            self.assertEqual(kd["edition_type"], "special")
+            expected_kd_payload = dict(kadokawa_book.prepared(), series_key="奇幻正式名")
+            self.assertEqual(kd["source_hash"], book_content_hash(expected_kd_payload))
+
+            cur.execute("SELECT COUNT(*) AS n FROM catalog_changes")
+            changes_after = cur.fetchone()["n"]
+            self.assertEqual(changes_after, changes_before + 2)
+
+            cur.execute(
+                "SELECT p.code AS publisher_code, fs.series_title, fs.normalized_series, "
+                "fs.follow_scope, fs.media_type, fs.created_at "
+                "FROM followed_series fs JOIN publishers p ON p.id = fs.publisher_id "
+                "WHERE fs.user_id = %s ORDER BY p.code",
+                (user_id,),
+            )
+            follows = {r["publisher_code"]: r for r in cur.fetchall()}
+            self.assertEqual(len(follows), 2)
+            self.assertEqual(follows["tongli"]["normalized_series"], "onepiece航海王")
+            self.assertEqual(follows["tongli"]["series_title"], "ONE PIECE～航海王～")
+            self.assertEqual(follows["tongli"]["follow_scope"], "all")
+            self.assertEqual(follows["tongli"]["created_at"], datetime(2026, 1, 1, 0, 0, 0))
+            self.assertEqual(follows["kadokawa"]["normalized_series"], "奇幻正式名")
+            self.assertEqual(follows["kadokawa"]["series_title"], "奇幻正式名")
+            self.assertEqual(follows["kadokawa"]["follow_scope"], "all")
+
+        # Followed series queries match both reindexed books immediately.
+        followed_list = list_series({"followed": "1"}, user_id)
+        self.assertEqual(followed_list["total"], 2)
+        self.assertEqual(
+            {(item["publisher_code"], item["series_key"], item["follow_scope"]) for item in followed_list["items"]},
+            {
+                ("tongli", "onepiece航海王", "all"),
+                ("kadokawa", "奇幻正式名", "all"),
+            },
+        )
+
+        # Manifest stays sync hash v1 compatible and subsequent upserts see zero hash drift.
+        manifest = catalog_manifest(0, 50)["items"]
+        manifest_by_key = {item["source_key"]: item for item in manifest}
+        self.assertEqual(manifest_by_key["IC8801"]["sync_hash_version"], SYNC_HASH_VERSION)
+        self.assertEqual(manifest_by_key["IC8801"]["sync_hash"], catalog_sync_hash(tongli_book.prepared()))
+        self.assertEqual(manifest_by_key["KADO8801"]["sync_hash_version"], SYNC_HASH_VERSION)
+        self.assertEqual(manifest_by_key["KADO8801"]["sync_hash"], catalog_sync_hash(kadokawa_book.prepared()))
+        self.assertEqual(upsert_book(tongli_book), "unchanged")
+        self.assertEqual(upsert_book(kadokawa_book), "unchanged")
+
+        # Part 3: Re-running reindex is idempotent and emits no extra catalog_changes.
+        self.assertEqual(rebuild_book_metadata(), 2)
+        with transaction() as conn, conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) AS n FROM catalog_changes")
+            self.assertEqual(cur.fetchone()["n"], changes_after)
+
+    def test_rebuild_book_metadata_keeps_valid_stable_follow_and_ambiguous_split(self):
+        from app.db import transaction
+        from app.models import BookRecord
+        from app.repository import list_series, rebuild_book_metadata, set_series_follow, upsert_book
+
+        with transaction() as conn, conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO users (provider, provider_subject, email, display_name, role, is_active) "
+                "VALUES ('google', 'sub-reindex-2', 'reindex2@example.test', 'Reindex Stable User', 'user', TRUE)"
+            )
+            user_id = cur.lastrowid
+            cur.execute("SELECT id FROM publishers WHERE code = 'kadokawa'")
+            kadokawa_id = int(cur.fetchone()["id"])
+            cur.execute(
+                "INSERT INTO series_aliases "
+                "(publisher_id, alias_key, canonical_title, canonical_key, match_method, confidence, approved) "
+                "VALUES (%s, 'oldtitle', 'New Display Title', 'stable', 'manual', 100, TRUE)",
+                (kadokawa_id,),
+            )
+
+        stable_book = BookRecord(
+            publisher_code="kadokawa",
+            source_key="KADO-STABLE-1",
+            title="Old Title (1)",
+            series_title="Old Title",
+            volume_label="1",
+            media_type="novel",
+            author="測試作者",
+            release_date=date(2026, 9, 10),
+            release_precision="day",
+            source_url="https://www.kadokawa.com.tw/products/KADO-STABLE-1",
+        )
+        split_book_a = BookRecord(
+            publisher_code="kadokawa",
+            source_key="KADO-SPLIT-A",
+            title="分拆系列甲 (1)",
+            series_title="分拆系列甲",
+            volume_label="1",
+            media_type="novel",
+            author="作者A",
+            release_date=date(2026, 9, 11),
+            release_precision="day",
+            source_url="https://www.kadokawa.com.tw/products/KADO-SPLIT-A",
+        )
+        split_book_b = BookRecord(
+            publisher_code="kadokawa",
+            source_key="KADO-SPLIT-B",
+            title="分拆系列乙 (1)",
+            series_title="分拆系列乙",
+            volume_label="1",
+            media_type="novel",
+            author="作者B",
+            release_date=date(2026, 9, 12),
+            release_precision="day",
+            source_url="https://www.kadokawa.com.tw/products/KADO-SPLIT-B",
+        )
+        self.assertEqual(upsert_book(stable_book), "inserted")
+        self.assertEqual(upsert_book(split_book_a), "inserted")
+        self.assertEqual(upsert_book(split_book_b), "inserted")
+
+        # User legitimately follows stable key with a display title different from series_key().
+        set_series_follow(
+            user_id,
+            "kadokawa",
+            "New Display Title",
+            "novel",
+            True,
+            scope="all",
+            series_key_value="stable",
+        )
+
+        # Simulate two books sharing a legacy key that splits into two distinct keys on reindex,
+        # plus an unmatched follow row whose display title must not be used to guess a key.
+        with transaction() as conn, conn.cursor() as cur:
+            cur.execute(
+                "UPDATE books SET series_key = 'shared_legacy' "
+                "WHERE source_key IN ('KADO-SPLIT-A', 'KADO-SPLIT-B')"
+            )
+            cur.execute(
+                "INSERT INTO followed_series "
+                "(user_id, publisher_id, series_title, normalized_series, follow_scope, media_type) "
+                "VALUES "
+                "(%s, %s, '分拆系列甲', 'shared_legacy', 'all', 'novel'), "
+                "(%s, %s, 'New Display Title', 'orphan_legacy', 'future', 'novel')",
+                (user_id, kadokawa_id, user_id, kadokawa_id),
+            )
+
+        self.assertEqual(rebuild_book_metadata(), 3)
+
+        with transaction() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT source_key, series_key FROM books ORDER BY source_key"
+            )
+            book_keys = {r["source_key"]: r["series_key"] for r in cur.fetchall()}
+            self.assertEqual(book_keys["KADO-STABLE-1"], "stable")
+            self.assertEqual(book_keys["KADO-SPLIT-A"], "分拆系列甲")
+            self.assertEqual(book_keys["KADO-SPLIT-B"], "分拆系列乙")
+
+            cur.execute(
+                "SELECT normalized_series, series_title, follow_scope FROM followed_series "
+                "WHERE user_id = %s ORDER BY normalized_series",
+                (user_id,),
+            )
+            follows = {r["normalized_series"]: (r["series_title"], r["follow_scope"]) for r in cur.fetchall()}
+            self.assertEqual(
+                follows,
+                {
+                    "orphan_legacy": ("New Display Title", "future"),
+                    "shared_legacy": ("分拆系列甲", "all"),
+                    "stable": ("New Display Title", "all"),
+                },
+            )
+
+        # The valid stable follow remains visible and matched in followed series list.
+        followed = list_series({"followed": "1"}, user_id)
+        self.assertEqual(followed["total"], 1)
+        self.assertEqual(followed["items"][0]["series_key"], "stable")
+        self.assertEqual(followed["items"][0]["series_title"], "New Display Title")
+        self.assertEqual(followed["items"][0]["follow_scope"], "all")
+
+    def test_rebuild_book_metadata_preserves_collation_equivalent_follow_key(self):
+        from datetime import datetime
+        from app.db import transaction
+        from app.models import BookRecord
+        from app.repository import (
+            _migrate_followed_series_in_tx,
+            list_series,
+            rebuild_book_metadata,
+            upsert_book,
+        )
+
+        with transaction() as conn, conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO users (provider, provider_subject, email, display_name, role, is_active) "
+                "VALUES ('google', 'sub-reindex-3', 'reindex3@example.test', 'Collation User', 'user', TRUE)"
+            )
+            user_id = cur.lastrowid
+            cur.execute("SELECT id FROM publishers WHERE code = 'kadokawa'")
+            kadokawa_id = int(cur.fetchone()["id"])
+            cur.execute(
+                "INSERT INTO series_aliases "
+                "(publisher_id, alias_key, canonical_title, canonical_key, match_method, confidence, approved) "
+                "VALUES (%s, 'café', 'Cafe', 'cafe', 'manual', 100, TRUE)",
+                (kadokawa_id,),
+            )
+
+        cafe_book = BookRecord(
+            publisher_code="kadokawa",
+            source_key="KADO-CAFE-1",
+            title="Café (1)",
+            series_title="Café",
+            volume_label="1",
+            media_type="novel",
+            author="測試作者",
+            release_date=date(2026, 10, 1),
+            release_precision="day",
+            source_url="https://www.kadokawa.com.tw/products/KADO-CAFE-1",
+        )
+        split_e1 = BookRecord(
+            publisher_code="kadokawa",
+            source_key="KADO-ELAN-1",
+            title="分拆一 (1)",
+            series_title="分拆一",
+            volume_label="1",
+            media_type="novel",
+            author="作者1",
+            release_date=date(2026, 10, 2),
+            release_precision="day",
+            source_url="https://www.kadokawa.com.tw/products/KADO-ELAN-1",
+        )
+        split_e2 = BookRecord(
+            publisher_code="kadokawa",
+            source_key="KADO-ELAN-2",
+            title="分拆二 (1)",
+            series_title="分拆二",
+            volume_label="1",
+            media_type="novel",
+            author="作者2",
+            release_date=date(2026, 10, 3),
+            release_precision="day",
+            source_url="https://www.kadokawa.com.tw/products/KADO-ELAN-2",
+        )
+        self.assertEqual(upsert_book(cafe_book), "inserted")
+        self.assertEqual(upsert_book(split_e1), "inserted")
+        self.assertEqual(upsert_book(split_e2), "inserted")
+
+        original_created = datetime(2026, 1, 15, 12, 30, 0)
+        split_created = datetime(2026, 1, 16, 8, 0, 0)
+        with transaction() as conn, conn.cursor() as cur:
+            # Force pre-reindex book key to 'café' and create a follow row on 'café'.
+            # Under utf8mb4_0900_ai_ci, MySQL treats 'café' and 'cafe' as the same PK.
+            cur.execute("UPDATE books SET series_key = 'café' WHERE source_key = 'KADO-CAFE-1'")
+            cur.execute("UPDATE books SET series_key = 'élan' WHERE source_key = 'KADO-ELAN-1'")
+            cur.execute("UPDATE books SET series_key = 'elan' WHERE source_key = 'KADO-ELAN-2'")
+            cur.execute(
+                "INSERT INTO followed_series "
+                "(user_id, publisher_id, series_title, normalized_series, follow_scope, media_type, created_at) "
+                "VALUES "
+                "(%s, %s, 'Café', 'café', 'all', 'novel', %s), "
+                "(%s, %s, 'Élan', 'élan', 'future', 'novel', %s)",
+                (user_id, kadokawa_id, original_created, user_id, kadokawa_id, split_created),
+            )
+            cur.execute(
+                "SELECT (normalized_series = 'cafe') AS eq FROM followed_series "
+                "WHERE user_id = %s AND publisher_id = %s AND normalized_series = 'café' AND media_type = 'novel'",
+                (user_id, kadokawa_id),
+            )
+            self.assertEqual(cur.fetchone()["eq"], 1)
+
+        self.assertEqual(rebuild_book_metadata(), 3)
+
+        with transaction() as conn, conn.cursor() as cur:
+            cur.execute("SELECT series_key FROM books WHERE source_key = 'KADO-CAFE-1'")
+            self.assertEqual(cur.fetchone()["series_key"], "cafe")
+
+            cur.execute(
+                "SELECT normalized_series, series_title, follow_scope, created_at "
+                "FROM followed_series WHERE user_id = %s ORDER BY normalized_series",
+                (user_id,),
+            )
+            follows = cur.fetchall()
+            self.assertEqual(len(follows), 2)
+            by_key = {row["normalized_series"]: row for row in follows}
+            self.assertIn("café", by_key)
+            self.assertEqual(by_key["café"]["follow_scope"], "all")
+            self.assertEqual(by_key["café"]["created_at"], original_created)
+            # Split across collation-equivalent old keys ('élan' and 'elan') must not move.
+            self.assertIn("élan", by_key)
+            self.assertEqual(by_key["élan"]["follow_scope"], "future")
+            self.assertEqual(by_key["élan"]["created_at"], split_created)
+
+            # Direct migration helper call for 'café' -> 'cafe' must also never delete the row.
+            migrated = _migrate_followed_series_in_tx(
+                cur,
+                {(kadokawa_id, "novel", "cafe")},
+                {(kadokawa_id, "novel", "café"): {"cafe"}},
+                {(kadokawa_id, "novel", "café"): {"Cafe"}},
+                {(kadokawa_id, "cafe"): "Cafe"},
+            )
+            self.assertEqual(migrated, 0)
+            cur.execute(
+                "SELECT follow_scope, created_at FROM followed_series "
+                "WHERE user_id = %s AND publisher_id = %s AND normalized_series = 'cafe' AND media_type = 'novel'",
+                (user_id, kadokawa_id),
+            )
+            still_present = cur.fetchone()
+            self.assertIsNotNone(still_present)
+            self.assertEqual(still_present["follow_scope"], "all")
+            self.assertEqual(still_present["created_at"], original_created)
+
+        followed = list_series({"followed": "1"}, user_id)
+        self.assertEqual(followed["total"], 1)
+        self.assertEqual(followed["items"][0]["series_key"], "cafe")
+        self.assertEqual(followed["items"][0]["follow_scope"], "all")

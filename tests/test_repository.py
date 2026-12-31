@@ -182,6 +182,234 @@ class RepositorySearchTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             set_book_rating(8, "adult")
 
+    def test_rebuild_book_metadata_updates_hash_changes_and_followed_series_in_one_tx(self) -> None:
+        from contextlib import contextmanager
+        from datetime import datetime
+        from app.models import BookRecord, SYNC_HASH_VERSION, catalog_sync_hash
+        from app.repository import rebuild_book_metadata
+
+        row = BookRecord(
+            publisher_code="tongli",
+            source_key="IC0001",
+            title="航海王 (100)",
+            media_type="manga",
+            source_url="https://www.tongli.com.tw/BooksDetail.aspx?BD=IC0001",
+            release_date=date(2026, 8, 1),
+            release_precision="day",
+        ).prepared()
+        expected_hash = row["source_hash"]
+        expected_sync_hash = catalog_sync_hash(row)
+        stale_row = {
+            **row,
+            "id": 10,
+            "publisher_id": 4,
+            "series_title": "航海王",
+            "series_key": "航海王",
+            "source_hash": "0" * 64,
+        }
+        follow_row = {
+            "user_id": 7,
+            "publisher_id": 4,
+            "publisher_code": "tongli",
+            "series_title": "航海王",
+            "normalized_series": "航海王",
+            "follow_scope": "all",
+            "media_type": "manga",
+            "created_at": datetime(2026, 1, 1, 0, 0, 0),
+        }
+
+        cursor = MagicMock()
+        cursor.fetchall.side_effect = [
+            [],
+            [stale_row],
+            [follow_row],
+            [],
+            [{"matched_key": "航海王"}],
+            [],
+        ]
+        connection = MagicMock()
+        connection.cursor.return_value.__enter__.return_value = cursor
+        tx_calls = 0
+
+        @contextmanager
+        def fake_tx():
+            nonlocal tx_calls
+            tx_calls += 1
+            yield connection
+
+        with patch("app.repository.transaction", fake_tx):
+            count = rebuild_book_metadata()
+
+        self.assertEqual(count, 1)
+        self.assertEqual(tx_calls, 1)
+        self.assertEqual(SYNC_HASH_VERSION, 1)
+        self.assertEqual(catalog_sync_hash({**stale_row, "series_title": "ONE PIECE～航海王～"}), expected_sync_hash)
+        cursor.executemany.assert_called_once()
+        update_sql, update_rows = cursor.executemany.call_args.args
+        self.assertIn("source_hash = %s", update_sql)
+        self.assertEqual(update_rows[0][0], "ONE PIECE～航海王～")
+        self.assertEqual(update_rows[0][1], "onepiece航海王")
+        self.assertEqual(update_rows[0][4], expected_hash)
+        executed_sqls = [call.args[0] for call in cursor.execute.call_args_list]
+        self.assertTrue(any("INSERT INTO catalog_changes" in sql for sql in executed_sqls))
+        self.assertTrue(any("INSERT INTO followed_series" in sql for sql in executed_sqls))
+        self.assertTrue(any("DELETE FROM followed_series" in sql for sql in executed_sqls))
+
+    def test_rebuild_book_metadata_propagates_failure_to_rollback_transaction(self) -> None:
+        from contextlib import contextmanager
+        from app.models import BookRecord
+        from app.repository import rebuild_book_metadata
+
+        row = BookRecord(
+            publisher_code="tongli",
+            source_key="IC0002",
+            title="航海王 (101)",
+            media_type="manga",
+            source_url="https://www.tongli.com.tw/BooksDetail.aspx?BD=IC0002",
+        ).prepared()
+        stale_row = {
+            **row,
+            "id": 11,
+            "publisher_id": 4,
+            "series_title": "航海王",
+            "series_key": "航海王",
+            "source_hash": "0" * 64,
+        }
+        cursor = MagicMock()
+        cursor.fetchall.side_effect = [[], [stale_row]]
+        connection = MagicMock()
+        connection.cursor.return_value.__enter__.return_value = cursor
+        rolled_back = False
+
+        @contextmanager
+        def fake_tx():
+            nonlocal rolled_back
+            try:
+                yield connection
+            except Exception:
+                rolled_back = True
+                raise
+
+        with patch("app.repository.transaction", fake_tx), \
+             patch("app.repository._migrate_followed_series_in_tx", side_effect=RuntimeError("boom")):
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                rebuild_book_metadata()
+
+        self.assertTrue(rolled_back)
+
+    def test_rebuild_book_metadata_preserves_valid_stable_follow_and_ambiguous_or_unmatched_follows(self) -> None:
+        from contextlib import contextmanager
+        from datetime import datetime
+        from app.models import BookRecord, book_content_hash
+        from app.repository import rebuild_book_metadata
+
+        stable_prepared = BookRecord(
+            publisher_code="kadokawa",
+            source_key="K-STABLE-1",
+            title="Old Title (1)",
+            series_title="Old Title",
+            media_type="novel",
+            source_url="https://www.kadokawa.com.tw/products/K-STABLE-1",
+        ).prepared()
+        stable_row = {
+            **stable_prepared,
+            "id": 21,
+            "publisher_id": 3,
+            "series_key": "stable",
+            "source_hash": book_content_hash({**stable_prepared, "series_key": "stable"}),
+        }
+        split_a = {
+            **BookRecord(
+                publisher_code="kadokawa",
+                source_key="K-SPLIT-A",
+                title="系列甲 (1)",
+                series_title="系列甲",
+                media_type="novel",
+                source_url="https://www.kadokawa.com.tw/products/K-SPLIT-A",
+            ).prepared(),
+            "id": 22,
+            "publisher_id": 3,
+            "series_key": "shared_old",
+            "source_hash": "a" * 64,
+        }
+        split_b = {
+            **BookRecord(
+                publisher_code="kadokawa",
+                source_key="K-SPLIT-B",
+                title="系列乙 (1)",
+                series_title="系列乙",
+                media_type="novel",
+                source_url="https://www.kadokawa.com.tw/products/K-SPLIT-B",
+            ).prepared(),
+            "id": 23,
+            "publisher_id": 3,
+            "series_key": "shared_old",
+            "source_hash": "b" * 64,
+        }
+        follows = [
+            {
+                "user_id": 9,
+                "publisher_id": 3,
+                "series_title": "New Display Title",
+                "normalized_series": "stable",
+                "follow_scope": "future",
+                "media_type": "novel",
+                "created_at": datetime(2026, 3, 1, 0, 0, 0),
+            },
+            {
+                "user_id": 9,
+                "publisher_id": 3,
+                "series_title": "系列甲",
+                "normalized_series": "shared_old",
+                "follow_scope": "all",
+                "media_type": "novel",
+                "created_at": datetime(2026, 3, 2, 0, 0, 0),
+            },
+            {
+                "user_id": 9,
+                "publisher_id": 3,
+                "series_title": "已下架系列",
+                "normalized_series": "unmatched_old",
+                "follow_scope": "future",
+                "media_type": "novel",
+                "created_at": datetime(2026, 3, 3, 0, 0, 0),
+            },
+        ]
+
+        cursor = MagicMock()
+        cursor.fetchall.side_effect = [
+            [
+                {
+                    "publisher_id": 3,
+                    "alias_key": "oldtitle",
+                    "canonical_title": "New Display Title",
+                    "canonical_key": "stable",
+                }
+            ],
+            [stable_row, split_a, split_b],
+            follows,
+            [],
+            [{"matched_key": "shared_old"}],
+            [],
+            [],
+        ]
+        cursor.fetchone.return_value = {"all_equal": 0}
+        connection = MagicMock()
+        connection.cursor.return_value.__enter__.return_value = cursor
+
+        @contextmanager
+        def fake_tx():
+            yield connection
+
+        with patch("app.repository.transaction", fake_tx):
+            count = rebuild_book_metadata()
+
+        self.assertEqual(count, 3)
+        executed_sqls = [call.args[0] for call in cursor.execute.call_args_list]
+        self.assertFalse(any("INSERT INTO followed_series" in sql for sql in executed_sqls))
+        self.assertFalse(any("DELETE FROM followed_series" in sql for sql in executed_sqls))
+        self.assertFalse(any("UPDATE followed_series" in sql for sql in executed_sqls))
+
 
 if __name__ == "__main__":
     unittest.main()
