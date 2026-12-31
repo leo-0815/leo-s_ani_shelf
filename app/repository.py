@@ -1480,6 +1480,65 @@ def export_catalog(
     }
 
 
+def _follow_row_matching_keys(
+    cursor: Any,
+    user_id: Any,
+    publisher_id: int,
+    media_type: str,
+    row_key: str,
+    candidates: list[str],
+    *,
+    chunk_size: int = 200,
+) -> list[str]:
+    """Return candidates equal to the locked followed_series row key under its DB collation."""
+    if not candidates:
+        return []
+    matched: list[str] = []
+    for start in range(0, len(candidates), chunk_size):
+        chunk = candidates[start : start + chunk_size]
+        union_sql = " UNION ALL ".join("SELECT %s AS val" for _ in chunk)
+        cursor.execute(
+            "SELECT c.val AS matched_key FROM followed_series fs "
+            f"JOIN ({union_sql}) c ON fs.normalized_series = c.val "
+            "WHERE fs.user_id = %s AND fs.publisher_id = %s "
+            "AND fs.normalized_series = %s AND fs.media_type = %s",
+            (*chunk, user_id, publisher_id, row_key, media_type),
+        )
+        matched.extend(str(item["matched_key"]) for item in cursor.fetchall())
+    return matched
+
+
+def _follow_column_all_equal(
+    cursor: Any,
+    user_id: Any,
+    publisher_id: int,
+    media_type: str,
+    row_key: str,
+    keys: list[str],
+) -> bool:
+    """Check whether all keys collapse to one key under followed_series collation."""
+    if len(keys) <= 1:
+        return True
+    first = keys[0]
+    comparisons = " AND ".join(
+        "CASE WHEN 0 THEN fs.normalized_series ELSE %s END = "
+        "CASE WHEN 0 THEN fs.normalized_series ELSE %s END"
+        for _ in keys[1:]
+    )
+    params: list[Any] = []
+    for other in keys[1:]:
+        params.extend((first, other))
+    params.extend((user_id, publisher_id, row_key, media_type))
+    cursor.execute(
+        f"SELECT ({comparisons}) AS all_equal FROM followed_series fs "
+        "WHERE fs.user_id = %s AND fs.publisher_id = %s "
+        "AND fs.normalized_series = %s AND fs.media_type = %s LIMIT 1",
+        params,
+    )
+    result = cursor.fetchone()
+    return bool(result and result.get("all_equal"))
+
+
 def _migrate_followed_series_in_tx(
     cursor: Any,
     active_book_keys: set[tuple[int, str, str]],
@@ -1493,32 +1552,76 @@ def _migrate_followed_series_in_tx(
         "FROM followed_series fs "
         "FOR UPDATE"
     )
+    active_by_group: dict[tuple[int, str], list[str]] = {}
+    for pub_id, media, key in active_book_keys:
+        active_by_group.setdefault((pub_id, media), []).append(key)
+    for keys in active_by_group.values():
+        keys.sort()
+
+    remap_keys_by_group: dict[tuple[int, str], list[str]] = {}
+    for pub_id, media, key in book_key_remaps:
+        remap_keys_by_group.setdefault((pub_id, media), []).append(key)
+    for keys in remap_keys_by_group.values():
+        keys.sort()
+
     migrated = 0
     for row in cursor.fetchall():
+        user_id = row["user_id"]
         publisher_id = int(row["publisher_id"])
         media_type = str(row["media_type"])
         old_key = str(row["normalized_series"])
         old_title = str(row["series_title"] or "")
 
-        # Keep any follow whose key still matches actual reindexed books.
+        # Keep any follow whose key still matches actual reindexed books under
+        # exact Python equality or the database's followed_series PK collation.
         if (publisher_id, media_type, old_key) in active_book_keys:
+            continue
+        group_active_keys = active_by_group.get((publisher_id, media_type), [])
+        if _follow_row_matching_keys(
+            cursor, user_id, publisher_id, media_type, old_key, group_active_keys
+        ):
             continue
 
         # Only migrate when actual reindexed books of the same publisher and
-        # media type prove a single non-empty destination key.
-        targets = book_key_remaps.get((publisher_id, media_type, old_key))
-        if not targets or len(targets) != 1:
-            continue
-        target_key = next(iter(targets))
-        if not target_key or target_key == old_key:
-            continue
-        if (publisher_id, media_type, target_key) not in active_book_keys:
+        # media type prove a single non-empty destination key under DB collation.
+        group_remap_keys = remap_keys_by_group.get((publisher_id, media_type), [])
+        matched_old_keys = set(
+            _follow_row_matching_keys(
+                cursor, user_id, publisher_id, media_type, old_key, group_remap_keys
+            )
+        )
+        if (publisher_id, media_type, old_key) in book_key_remaps:
+            matched_old_keys.add(old_key)
+        if not matched_old_keys:
             continue
 
-        target_key = target_key[:190]
-        candidate_titles = sorted(
-            title for title in remapped_book_titles.get((publisher_id, media_type, old_key), set()) if title
-        )
+        targets: set[str] = set()
+        candidate_titles_set: set[str] = set()
+        for matched_old in matched_old_keys:
+            targets.update(book_key_remaps.get((publisher_id, media_type, matched_old), set()))
+            candidate_titles_set.update(
+                remapped_book_titles.get((publisher_id, media_type, matched_old), set())
+            )
+        if not targets or "" in targets:
+            continue
+        sorted_targets = sorted(targets)
+        if len(sorted_targets) > 1 and not _follow_column_all_equal(
+            cursor, user_id, publisher_id, media_type, old_key, sorted_targets
+        ):
+            continue
+        target_key = sorted_targets[0][:190]
+        if not target_key or target_key == old_key:
+            continue
+        if (publisher_id, media_type, sorted_targets[0]) not in active_book_keys:
+            continue
+
+        # Never INSERT+DELETE when the database treats old_key and target_key as the same PK.
+        if _follow_row_matching_keys(
+            cursor, user_id, publisher_id, media_type, old_key, [target_key]
+        ):
+            continue
+
+        candidate_titles = sorted(title for title in candidate_titles_set if title)
         target_title = (
             canonical_titles_by_key.get((publisher_id, target_key))
             or (candidate_titles[0] if candidate_titles else old_title)
@@ -1533,7 +1636,7 @@ def _migrate_followed_series_in_tx(
             "follow_scope = IF(follow_scope = 'all' OR VALUES(follow_scope) = 'all', 'all', 'future'), "
             "created_at = LEAST(created_at, VALUES(created_at))",
             (
-                row["user_id"],
+                user_id,
                 publisher_id,
                 target_title,
                 target_key,
@@ -1544,8 +1647,9 @@ def _migrate_followed_series_in_tx(
         )
         cursor.execute(
             "DELETE FROM followed_series WHERE user_id = %s AND publisher_id = %s "
-            "AND normalized_series = %s AND media_type = %s",
-            (row["user_id"], publisher_id, old_key, media_type),
+            "AND normalized_series = %s AND media_type = %s "
+            "AND NOT (normalized_series = %s)",
+            (user_id, publisher_id, old_key, media_type, target_key),
         )
         migrated += 1
     return migrated

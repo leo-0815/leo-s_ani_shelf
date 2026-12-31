@@ -839,3 +839,138 @@ class SchemaAndTransactionsMySQLTests(unittest.TestCase):
         self.assertEqual(followed["items"][0]["series_key"], "stable")
         self.assertEqual(followed["items"][0]["series_title"], "New Display Title")
         self.assertEqual(followed["items"][0]["follow_scope"], "all")
+
+    def test_rebuild_book_metadata_preserves_collation_equivalent_follow_key(self):
+        from datetime import datetime
+        from app.db import transaction
+        from app.models import BookRecord
+        from app.repository import (
+            _migrate_followed_series_in_tx,
+            list_series,
+            rebuild_book_metadata,
+            upsert_book,
+        )
+
+        with transaction() as conn, conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO users (provider, provider_subject, email, display_name, role, is_active) "
+                "VALUES ('google', 'sub-reindex-3', 'reindex3@example.test', 'Collation User', 'user', TRUE)"
+            )
+            user_id = cur.lastrowid
+            cur.execute("SELECT id FROM publishers WHERE code = 'kadokawa'")
+            kadokawa_id = int(cur.fetchone()["id"])
+            cur.execute(
+                "INSERT INTO series_aliases "
+                "(publisher_id, alias_key, canonical_title, canonical_key, match_method, confidence, approved) "
+                "VALUES (%s, 'café', 'Cafe', 'cafe', 'manual', 100, TRUE)",
+                (kadokawa_id,),
+            )
+
+        cafe_book = BookRecord(
+            publisher_code="kadokawa",
+            source_key="KADO-CAFE-1",
+            title="Café (1)",
+            series_title="Café",
+            volume_label="1",
+            media_type="novel",
+            author="測試作者",
+            release_date=date(2026, 10, 1),
+            release_precision="day",
+            source_url="https://www.kadokawa.com.tw/products/KADO-CAFE-1",
+        )
+        split_e1 = BookRecord(
+            publisher_code="kadokawa",
+            source_key="KADO-ELAN-1",
+            title="分拆一 (1)",
+            series_title="分拆一",
+            volume_label="1",
+            media_type="novel",
+            author="作者1",
+            release_date=date(2026, 10, 2),
+            release_precision="day",
+            source_url="https://www.kadokawa.com.tw/products/KADO-ELAN-1",
+        )
+        split_e2 = BookRecord(
+            publisher_code="kadokawa",
+            source_key="KADO-ELAN-2",
+            title="分拆二 (1)",
+            series_title="分拆二",
+            volume_label="1",
+            media_type="novel",
+            author="作者2",
+            release_date=date(2026, 10, 3),
+            release_precision="day",
+            source_url="https://www.kadokawa.com.tw/products/KADO-ELAN-2",
+        )
+        self.assertEqual(upsert_book(cafe_book), "inserted")
+        self.assertEqual(upsert_book(split_e1), "inserted")
+        self.assertEqual(upsert_book(split_e2), "inserted")
+
+        original_created = datetime(2026, 1, 15, 12, 30, 0)
+        split_created = datetime(2026, 1, 16, 8, 0, 0)
+        with transaction() as conn, conn.cursor() as cur:
+            # Force pre-reindex book key to 'café' and create a follow row on 'café'.
+            # Under utf8mb4_0900_ai_ci, MySQL treats 'café' and 'cafe' as the same PK.
+            cur.execute("UPDATE books SET series_key = 'café' WHERE source_key = 'KADO-CAFE-1'")
+            cur.execute("UPDATE books SET series_key = 'élan' WHERE source_key = 'KADO-ELAN-1'")
+            cur.execute("UPDATE books SET series_key = 'elan' WHERE source_key = 'KADO-ELAN-2'")
+            cur.execute(
+                "INSERT INTO followed_series "
+                "(user_id, publisher_id, series_title, normalized_series, follow_scope, media_type, created_at) "
+                "VALUES "
+                "(%s, %s, 'Café', 'café', 'all', 'novel', %s), "
+                "(%s, %s, 'Élan', 'élan', 'future', 'novel', %s)",
+                (user_id, kadokawa_id, original_created, user_id, kadokawa_id, split_created),
+            )
+            cur.execute(
+                "SELECT (normalized_series = 'cafe') AS eq FROM followed_series "
+                "WHERE user_id = %s AND publisher_id = %s AND normalized_series = 'café' AND media_type = 'novel'",
+                (user_id, kadokawa_id),
+            )
+            self.assertEqual(cur.fetchone()["eq"], 1)
+
+        self.assertEqual(rebuild_book_metadata(), 3)
+
+        with transaction() as conn, conn.cursor() as cur:
+            cur.execute("SELECT series_key FROM books WHERE source_key = 'KADO-CAFE-1'")
+            self.assertEqual(cur.fetchone()["series_key"], "cafe")
+
+            cur.execute(
+                "SELECT normalized_series, series_title, follow_scope, created_at "
+                "FROM followed_series WHERE user_id = %s ORDER BY normalized_series",
+                (user_id,),
+            )
+            follows = cur.fetchall()
+            self.assertEqual(len(follows), 2)
+            by_key = {row["normalized_series"]: row for row in follows}
+            self.assertIn("café", by_key)
+            self.assertEqual(by_key["café"]["follow_scope"], "all")
+            self.assertEqual(by_key["café"]["created_at"], original_created)
+            # Split across collation-equivalent old keys ('élan' and 'elan') must not move.
+            self.assertIn("élan", by_key)
+            self.assertEqual(by_key["élan"]["follow_scope"], "future")
+            self.assertEqual(by_key["élan"]["created_at"], split_created)
+
+            # Direct migration helper call for 'café' -> 'cafe' must also never delete the row.
+            migrated = _migrate_followed_series_in_tx(
+                cur,
+                {(kadokawa_id, "novel", "cafe")},
+                {(kadokawa_id, "novel", "café"): {"cafe"}},
+                {(kadokawa_id, "novel", "café"): {"Cafe"}},
+                {(kadokawa_id, "cafe"): "Cafe"},
+            )
+            self.assertEqual(migrated, 0)
+            cur.execute(
+                "SELECT follow_scope, created_at FROM followed_series "
+                "WHERE user_id = %s AND publisher_id = %s AND normalized_series = 'cafe' AND media_type = 'novel'",
+                (user_id, kadokawa_id),
+            )
+            still_present = cur.fetchone()
+            self.assertIsNotNone(still_present)
+            self.assertEqual(still_present["follow_scope"], "all")
+            self.assertEqual(still_present["created_at"], original_created)
+
+        followed = list_series({"followed": "1"}, user_id)
+        self.assertEqual(followed["total"], 1)
+        self.assertEqual(followed["items"][0]["series_key"], "cafe")
+        self.assertEqual(followed["items"][0]["follow_scope"], "all")

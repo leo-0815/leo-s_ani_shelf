@@ -223,6 +223,9 @@ class RepositorySearchTests(unittest.TestCase):
             [],
             [stale_row],
             [follow_row],
+            [],
+            [{"matched_key": "航海王"}],
+            [],
         ]
         connection = MagicMock()
         connection.cursor.return_value.__enter__.return_value = cursor
@@ -385,7 +388,12 @@ class RepositorySearchTests(unittest.TestCase):
             ],
             [stable_row, split_a, split_b],
             follows,
+            [],
+            [{"matched_key": "shared_old"}],
+            [],
+            [],
         ]
+        cursor.fetchone.return_value = {"all_equal": 0}
         connection = MagicMock()
         connection.cursor.return_value.__enter__.return_value = cursor
 
