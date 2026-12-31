@@ -114,6 +114,7 @@ class RatingEnrichmentTests(unittest.TestCase):
         self.assertIn("本機版 main", str(finish_ctx.exception))
 
     def test_anishelf_cli_ratings_sync_and_preflight_subprocess_hint(self):
+        import os
         import subprocess
         import sys
         from pathlib import Path
@@ -122,6 +123,7 @@ class RatingEnrichmentTests(unittest.TestCase):
             self.skipTest("cloud branch guard only")
 
         root = Path(__file__).resolve().parents[1]
+        env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
         for flag_args, expected_flag in (
             (["--sync"], "--sync"),
             (["--preflight", "compare"], "--preflight"),
@@ -131,6 +133,7 @@ class RatingEnrichmentTests(unittest.TestCase):
                 proc = subprocess.run(
                     [sys.executable, str(root / "anishelf.py"), "ratings", *flag_args],
                     cwd=str(root),
+                    env=env,
                     capture_output=True,
                     text=True,
                     encoding="utf-8",

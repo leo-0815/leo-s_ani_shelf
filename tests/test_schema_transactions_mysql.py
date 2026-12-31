@@ -719,3 +719,123 @@ class SchemaAndTransactionsMySQLTests(unittest.TestCase):
         with transaction() as conn, conn.cursor() as cur:
             cur.execute("SELECT COUNT(*) AS n FROM catalog_changes")
             self.assertEqual(cur.fetchone()["n"], changes_after)
+
+    def test_rebuild_book_metadata_keeps_valid_stable_follow_and_ambiguous_split(self):
+        from app.db import transaction
+        from app.models import BookRecord
+        from app.repository import list_series, rebuild_book_metadata, set_series_follow, upsert_book
+
+        with transaction() as conn, conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO users (provider, provider_subject, email, display_name, role, is_active) "
+                "VALUES ('google', 'sub-reindex-2', 'reindex2@example.test', 'Reindex Stable User', 'user', TRUE)"
+            )
+            user_id = cur.lastrowid
+            cur.execute("SELECT id FROM publishers WHERE code = 'kadokawa'")
+            kadokawa_id = int(cur.fetchone()["id"])
+            cur.execute(
+                "INSERT INTO series_aliases "
+                "(publisher_id, alias_key, canonical_title, canonical_key, match_method, confidence, approved) "
+                "VALUES (%s, 'oldtitle', 'New Display Title', 'stable', 'manual', 100, TRUE)",
+                (kadokawa_id,),
+            )
+
+        stable_book = BookRecord(
+            publisher_code="kadokawa",
+            source_key="KADO-STABLE-1",
+            title="Old Title (1)",
+            series_title="Old Title",
+            volume_label="1",
+            media_type="novel",
+            author="測試作者",
+            release_date=date(2026, 9, 10),
+            release_precision="day",
+            source_url="https://www.kadokawa.com.tw/products/KADO-STABLE-1",
+        )
+        split_book_a = BookRecord(
+            publisher_code="kadokawa",
+            source_key="KADO-SPLIT-A",
+            title="分拆系列甲 (1)",
+            series_title="分拆系列甲",
+            volume_label="1",
+            media_type="novel",
+            author="作者A",
+            release_date=date(2026, 9, 11),
+            release_precision="day",
+            source_url="https://www.kadokawa.com.tw/products/KADO-SPLIT-A",
+        )
+        split_book_b = BookRecord(
+            publisher_code="kadokawa",
+            source_key="KADO-SPLIT-B",
+            title="分拆系列乙 (1)",
+            series_title="分拆系列乙",
+            volume_label="1",
+            media_type="novel",
+            author="作者B",
+            release_date=date(2026, 9, 12),
+            release_precision="day",
+            source_url="https://www.kadokawa.com.tw/products/KADO-SPLIT-B",
+        )
+        self.assertEqual(upsert_book(stable_book), "inserted")
+        self.assertEqual(upsert_book(split_book_a), "inserted")
+        self.assertEqual(upsert_book(split_book_b), "inserted")
+
+        # User legitimately follows stable key with a display title different from series_key().
+        set_series_follow(
+            user_id,
+            "kadokawa",
+            "New Display Title",
+            "novel",
+            True,
+            scope="all",
+            series_key_value="stable",
+        )
+
+        # Simulate two books sharing a legacy key that splits into two distinct keys on reindex,
+        # plus an unmatched follow row whose display title must not be used to guess a key.
+        with transaction() as conn, conn.cursor() as cur:
+            cur.execute(
+                "UPDATE books SET series_key = 'shared_legacy' "
+                "WHERE source_key IN ('KADO-SPLIT-A', 'KADO-SPLIT-B')"
+            )
+            cur.execute(
+                "INSERT INTO followed_series "
+                "(user_id, publisher_id, series_title, normalized_series, follow_scope, media_type) "
+                "VALUES "
+                "(%s, %s, '分拆系列甲', 'shared_legacy', 'all', 'novel'), "
+                "(%s, %s, 'New Display Title', 'orphan_legacy', 'future', 'novel')",
+                (user_id, kadokawa_id, user_id, kadokawa_id),
+            )
+
+        self.assertEqual(rebuild_book_metadata(), 3)
+
+        with transaction() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT source_key, series_key FROM books ORDER BY source_key"
+            )
+            book_keys = {r["source_key"]: r["series_key"] for r in cur.fetchall()}
+            self.assertEqual(book_keys["KADO-STABLE-1"], "stable")
+            self.assertEqual(book_keys["KADO-SPLIT-A"], "分拆系列甲")
+            self.assertEqual(book_keys["KADO-SPLIT-B"], "分拆系列乙")
+
+            cur.execute(
+                "SELECT normalized_series, series_title, follow_scope FROM followed_series "
+                "WHERE user_id = %s ORDER BY normalized_series",
+                (user_id,),
+            )
+            follows = {r["normalized_series"]: (r["series_title"], r["follow_scope"]) for r in cur.fetchall()}
+            self.assertEqual(
+                follows,
+                {
+                    "orphan_legacy": ("New Display Title", "future"),
+                    "shared_legacy": ("分拆系列甲", "all"),
+                    "stable": ("New Display Title", "all"),
+                },
+            )
+
+        # The valid stable follow remains visible and matched in followed series list.
+        followed = list_series({"followed": "1"}, user_id)
+        self.assertEqual(followed["total"], 1)
+        self.assertEqual(followed["items"][0]["series_key"], "stable")
+        self.assertEqual(followed["items"][0]["series_title"], "New Display Title")
+        self.assertEqual(followed["items"][0]["follow_scope"], "all")

@@ -294,6 +294,114 @@ class RepositorySearchTests(unittest.TestCase):
 
         self.assertTrue(rolled_back)
 
+    def test_rebuild_book_metadata_preserves_valid_stable_follow_and_ambiguous_or_unmatched_follows(self) -> None:
+        from contextlib import contextmanager
+        from datetime import datetime
+        from app.models import BookRecord, book_content_hash
+        from app.repository import rebuild_book_metadata
+
+        stable_prepared = BookRecord(
+            publisher_code="kadokawa",
+            source_key="K-STABLE-1",
+            title="Old Title (1)",
+            series_title="Old Title",
+            media_type="novel",
+            source_url="https://www.kadokawa.com.tw/products/K-STABLE-1",
+        ).prepared()
+        stable_row = {
+            **stable_prepared,
+            "id": 21,
+            "publisher_id": 3,
+            "series_key": "stable",
+            "source_hash": book_content_hash({**stable_prepared, "series_key": "stable"}),
+        }
+        split_a = {
+            **BookRecord(
+                publisher_code="kadokawa",
+                source_key="K-SPLIT-A",
+                title="系列甲 (1)",
+                series_title="系列甲",
+                media_type="novel",
+                source_url="https://www.kadokawa.com.tw/products/K-SPLIT-A",
+            ).prepared(),
+            "id": 22,
+            "publisher_id": 3,
+            "series_key": "shared_old",
+            "source_hash": "a" * 64,
+        }
+        split_b = {
+            **BookRecord(
+                publisher_code="kadokawa",
+                source_key="K-SPLIT-B",
+                title="系列乙 (1)",
+                series_title="系列乙",
+                media_type="novel",
+                source_url="https://www.kadokawa.com.tw/products/K-SPLIT-B",
+            ).prepared(),
+            "id": 23,
+            "publisher_id": 3,
+            "series_key": "shared_old",
+            "source_hash": "b" * 64,
+        }
+        follows = [
+            {
+                "user_id": 9,
+                "publisher_id": 3,
+                "series_title": "New Display Title",
+                "normalized_series": "stable",
+                "follow_scope": "future",
+                "media_type": "novel",
+                "created_at": datetime(2026, 3, 1, 0, 0, 0),
+            },
+            {
+                "user_id": 9,
+                "publisher_id": 3,
+                "series_title": "系列甲",
+                "normalized_series": "shared_old",
+                "follow_scope": "all",
+                "media_type": "novel",
+                "created_at": datetime(2026, 3, 2, 0, 0, 0),
+            },
+            {
+                "user_id": 9,
+                "publisher_id": 3,
+                "series_title": "已下架系列",
+                "normalized_series": "unmatched_old",
+                "follow_scope": "future",
+                "media_type": "novel",
+                "created_at": datetime(2026, 3, 3, 0, 0, 0),
+            },
+        ]
+
+        cursor = MagicMock()
+        cursor.fetchall.side_effect = [
+            [
+                {
+                    "publisher_id": 3,
+                    "alias_key": "oldtitle",
+                    "canonical_title": "New Display Title",
+                    "canonical_key": "stable",
+                }
+            ],
+            [stable_row, split_a, split_b],
+            follows,
+        ]
+        connection = MagicMock()
+        connection.cursor.return_value.__enter__.return_value = cursor
+
+        @contextmanager
+        def fake_tx():
+            yield connection
+
+        with patch("app.repository.transaction", fake_tx):
+            count = rebuild_book_metadata()
+
+        self.assertEqual(count, 3)
+        executed_sqls = [call.args[0] for call in cursor.execute.call_args_list]
+        self.assertFalse(any("INSERT INTO followed_series" in sql for sql in executed_sqls))
+        self.assertFalse(any("DELETE FROM followed_series" in sql for sql in executed_sqls))
+        self.assertFalse(any("UPDATE followed_series" in sql for sql in executed_sqls))
+
 
 if __name__ == "__main__":
     unittest.main()

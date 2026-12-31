@@ -1482,88 +1482,71 @@ def export_catalog(
 
 def _migrate_followed_series_in_tx(
     cursor: Any,
-    approved_aliases: dict[tuple[int, str], tuple[str, str]],
-    book_key_remaps: dict[tuple[int, str, str], set[tuple[str, str]]],
+    active_book_keys: set[tuple[int, str, str]],
+    book_key_remaps: dict[tuple[int, str, str], set[str]],
+    remapped_book_titles: dict[tuple[int, str, str], set[str]],
+    canonical_titles_by_key: dict[tuple[int, str], str],
 ) -> int:
     cursor.execute(
         "SELECT fs.user_id, fs.publisher_id, fs.series_title, fs.normalized_series, "
-        "fs.follow_scope, fs.media_type, fs.created_at, p.code AS publisher_code "
-        "FROM followed_series fs JOIN publishers p ON p.id = fs.publisher_id "
+        "fs.follow_scope, fs.media_type, fs.created_at "
+        "FROM followed_series fs "
         "FOR UPDATE"
     )
     migrated = 0
     for row in cursor.fetchall():
         publisher_id = int(row["publisher_id"])
-        publisher_code = str(row["publisher_code"])
         media_type = str(row["media_type"])
         old_key = str(row["normalized_series"])
         old_title = str(row["series_title"] or "")
 
-        computed_key = series_key(old_title, publisher_code)
-        computed_title = canonical_series_title(old_title, publisher_code) or old_title
-
-        if computed_key and (publisher_id, computed_key) in approved_aliases:
-            target_key, alias_title = approved_aliases[(publisher_id, computed_key)]
-            target_title = alias_title or computed_title
-        elif (publisher_id, old_key) in approved_aliases:
-            target_key, alias_title = approved_aliases[(publisher_id, old_key)]
-            target_title = alias_title or computed_title
-        elif computed_key:
-            target_key = computed_key
-            target_title = computed_title
-        else:
-            target_key = old_key
-            target_title = old_title
-
-        if target_key == old_key:
-            remapped = book_key_remaps.get((publisher_id, media_type, old_key))
-            if remapped:
-                unique_keys = {key for key, _title in remapped}
-                if len(unique_keys) == 1:
-                    sole_key = next(iter(unique_keys))
-                    if sole_key and sole_key != old_key:
-                        target_key = sole_key
-                        candidate_titles = sorted(title for _key, title in remapped if title)
-                        if candidate_titles:
-                            target_title = candidate_titles[0]
-
-        target_key = target_key[:190]
-        target_title = (target_title or old_title)[:500]
-        if not target_key or (target_key == old_key and target_title == old_title):
+        # Keep any follow whose key still matches actual reindexed books.
+        if (publisher_id, media_type, old_key) in active_book_keys:
             continue
 
-        if target_key == old_key:
-            cursor.execute(
-                "UPDATE followed_series SET series_title = %s "
-                "WHERE user_id = %s AND publisher_id = %s "
-                "AND normalized_series = %s AND media_type = %s",
-                (target_title, row["user_id"], publisher_id, old_key, media_type),
-            )
-        else:
-            created_at = row.get("created_at") or datetime.utcnow().replace(microsecond=0)
-            cursor.execute(
-                "INSERT INTO followed_series "
-                "(user_id, publisher_id, series_title, normalized_series, follow_scope, media_type, created_at) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s) "
-                "ON DUPLICATE KEY UPDATE "
-                "series_title = VALUES(series_title), "
-                "follow_scope = IF(follow_scope = 'all' OR VALUES(follow_scope) = 'all', 'all', 'future'), "
-                "created_at = LEAST(created_at, VALUES(created_at))",
-                (
-                    row["user_id"],
-                    publisher_id,
-                    target_title,
-                    target_key,
-                    row.get("follow_scope") or "future",
-                    media_type,
-                    created_at,
-                ),
-            )
-            cursor.execute(
-                "DELETE FROM followed_series WHERE user_id = %s AND publisher_id = %s "
-                "AND normalized_series = %s AND media_type = %s",
-                (row["user_id"], publisher_id, old_key, media_type),
-            )
+        # Only migrate when actual reindexed books of the same publisher and
+        # media type prove a single non-empty destination key.
+        targets = book_key_remaps.get((publisher_id, media_type, old_key))
+        if not targets or len(targets) != 1:
+            continue
+        target_key = next(iter(targets))
+        if not target_key or target_key == old_key:
+            continue
+        if (publisher_id, media_type, target_key) not in active_book_keys:
+            continue
+
+        target_key = target_key[:190]
+        candidate_titles = sorted(
+            title for title in remapped_book_titles.get((publisher_id, media_type, old_key), set()) if title
+        )
+        target_title = (
+            canonical_titles_by_key.get((publisher_id, target_key))
+            or (candidate_titles[0] if candidate_titles else old_title)
+        )[:500]
+        created_at = row.get("created_at") or datetime.utcnow().replace(microsecond=0)
+        cursor.execute(
+            "INSERT INTO followed_series "
+            "(user_id, publisher_id, series_title, normalized_series, follow_scope, media_type, created_at) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s) "
+            "ON DUPLICATE KEY UPDATE "
+            "series_title = COALESCE(NULLIF(series_title, ''), VALUES(series_title)), "
+            "follow_scope = IF(follow_scope = 'all' OR VALUES(follow_scope) = 'all', 'all', 'future'), "
+            "created_at = LEAST(created_at, VALUES(created_at))",
+            (
+                row["user_id"],
+                publisher_id,
+                target_title,
+                target_key,
+                row.get("follow_scope") or "future",
+                media_type,
+                created_at,
+            ),
+        )
+        cursor.execute(
+            "DELETE FROM followed_series WHERE user_id = %s AND publisher_id = %s "
+            "AND normalized_series = %s AND media_type = %s",
+            (row["user_id"], publisher_id, old_key, media_type),
+        )
         migrated += 1
     return migrated
 
@@ -1576,13 +1559,18 @@ def rebuild_book_metadata() -> int:
                 "SELECT publisher_id, alias_key, canonical_title, canonical_key "
                 "FROM series_aliases WHERE approved = TRUE"
             )
-            approved_aliases = {
-                (int(alias["publisher_id"]), str(alias["alias_key"])): (
-                    str(alias["canonical_key"]),
-                    str(alias.get("canonical_title") or ""),
-                )
-                for alias in cursor.fetchall()
-            }
+            approved_aliases: dict[tuple[int, str], str] = {}
+            canonical_titles_by_key: dict[tuple[int, str], str] = {}
+            for alias in cursor.fetchall():
+                pub_id = int(alias["publisher_id"])
+                canon_key = str(alias["canonical_key"])
+                canon_title = str(alias.get("canonical_title") or "")
+                approved_aliases[(pub_id, str(alias["alias_key"]))] = canon_key
+                if canon_title:
+                    existing_title = canonical_titles_by_key.get((pub_id, canon_key))
+                    if existing_title is None or canon_title < existing_title:
+                        canonical_titles_by_key[(pub_id, canon_key)] = canon_title
+
             cursor.execute(
                 "SELECT b.*, p.code AS publisher_code FROM books b "
                 "JOIN publishers p ON p.id = b.publisher_id ORDER BY b.id FOR UPDATE"
@@ -1590,18 +1578,22 @@ def rebuild_book_metadata() -> int:
             rows = cursor.fetchall()
             book_updates: list[tuple[Any, ...]] = []
             change_records: list[tuple[int, str, list[str]]] = []
-            book_key_remaps: dict[tuple[int, str, str], set[tuple[str, str]]] = {}
+            active_book_keys: set[tuple[int, str, str]] = set()
+            book_key_remaps: dict[tuple[int, str, str], set[str]] = {}
+            remapped_book_titles: dict[tuple[int, str, str], set[str]] = {}
 
             for row in rows:
                 publisher_id = int(row["publisher_id"])
                 publisher_code = str(row["publisher_code"])
+                media_type = str(row["media_type"])
                 raw_series = row["series_title"] or infer_series_title(row["title"])
                 new_series_title = canonical_series_title(raw_series, publisher_code) or None
                 new_series_key = series_key(raw_series, publisher_code) or None
                 if new_series_key:
-                    alias_target = approved_aliases.get((publisher_id, new_series_key))
-                    if alias_target:
-                        new_series_key = alias_target[0]
+                    new_series_key = approved_aliases.get(
+                        (publisher_id, new_series_key),
+                        new_series_key,
+                    )
                 new_volume = extract_volume(row["title"])
                 new_edition = detect_edition(row["title"])
 
@@ -1614,13 +1606,15 @@ def rebuild_book_metadata() -> int:
                 payload["edition_type"] = new_edition
                 new_source_hash = book_content_hash(payload)
 
+                if new_series_key:
+                    active_book_keys.add((publisher_id, media_type, new_series_key))
+
                 old_series_key = str(row.get("series_key") or "")
                 if old_series_key:
-                    remap_bucket = book_key_remaps.setdefault(
-                        (publisher_id, str(row["media_type"]), old_series_key),
-                        set(),
-                    )
-                    remap_bucket.add((str(new_series_key or ""), str(new_series_title or "")))
+                    group_key = (publisher_id, media_type, old_series_key)
+                    book_key_remaps.setdefault(group_key, set()).add(str(new_series_key or ""))
+                    if new_series_title:
+                        remapped_book_titles.setdefault(group_key, set()).add(new_series_title)
 
                 updated_fields = {
                     "series_title": new_series_title,
@@ -1660,7 +1654,13 @@ def rebuild_book_metadata() -> int:
                         "manual",
                         changed_fields,
                     )
-            _migrate_followed_series_in_tx(cursor, approved_aliases, book_key_remaps)
+            _migrate_followed_series_in_tx(
+                cursor,
+                active_book_keys,
+                book_key_remaps,
+                remapped_book_titles,
+                canonical_titles_by_key,
+            )
     return len(rows)
 
 
