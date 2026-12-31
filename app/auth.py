@@ -127,7 +127,7 @@ def current_user(cookie_header: str | None) -> dict[str, Any] | None:
             cursor.execute(
                 "SELECT u.id, u.email, u.display_name, u.avatar_url, u.role, "
                 "s.csrf_token, s.expires_at, "
-                "COALESCE(up.general_audience, u.role <> 'admin') AS general_audience, "
+                "up.general_audience, "
                 "up.content_mode, "
                 "TIMESTAMPDIFF(MINUTE, s.last_seen_at, CURRENT_TIMESTAMP) >= %s AS should_touch "
                 "FROM user_sessions s JOIN users u ON u.id = s.user_id "
@@ -137,6 +137,17 @@ def current_user(cookie_header: str | None) -> dict[str, Any] | None:
                 (settings.session_touch_minutes, token_hash(token)),
             )
             user = cursor.fetchone()
+            if user and user["role"] == "admin" and _admin_list_is_authoritative(settings):
+                email = str(user["email"]).strip().casefold()
+                if email not in settings.admin_emails:
+                    # Revoke an existing session without forcing sign-in. Match
+                    # the observed identity, in case another login changed it.
+                    cursor.execute(
+                        "UPDATE users SET role = 'user' WHERE id = %s "
+                        "AND role = 'admin' AND BINARY email = BINARY %s",
+                        (user["id"], user["email"]),
+                    )
+                    user["role"] = "user"
             if user and user.get("should_touch"):
                 cursor.execute(
                     "UPDATE user_sessions SET last_seen_at = CURRENT_TIMESTAMP WHERE token_hash = %s",
@@ -146,7 +157,8 @@ def current_user(cookie_header: str | None) -> dict[str, Any] | None:
         return None
     user["id"] = int(user["id"])
     user["is_admin"] = user["role"] == "admin"
-    user["general_audience"] = bool(user.get("general_audience", user["role"] != "admin"))
+    preference = user.get("general_audience")
+    user["general_audience"] = user["role"] != "admin" if preference is None else bool(preference)
     from .preferences import content_mode, preference_values
     user.update(preference_values(content_mode(user.get("content_mode"), user["general_audience"])))
     user.pop("expires_at", None)
@@ -194,9 +206,16 @@ def clear_cookie(name: str, settings: Settings | None = None, path: str = "/") -
     return f"{name}=; Path={path}; HttpOnly; SameSite=Lax; Max-Age=0{secure}"
 
 
+def _admin_list_is_authoritative(settings: Settings) -> bool:
+    # An empty cloud list means no administrators. Preserve the manual local
+    # roles only when no local administrator list has been configured.
+    return settings.cloud_mode or bool(settings.admin_emails)
+
+
 def _upsert_user(claims: dict[str, Any], settings: Settings) -> dict[str, Any]:
     email = str(claims["email"]).strip().casefold()
     configured_admin = email in settings.admin_emails
+    role_update = "VALUES(role)" if _admin_list_is_authoritative(settings) else "role"
     with transaction() as connection:
         with connection.cursor() as cursor:
             cursor.execute(
@@ -204,7 +223,7 @@ def _upsert_user(claims: dict[str, Any], settings: Settings) -> dict[str, Any]:
                 "VALUES ('google', %s, %s, %s, %s, %s) "
                 "ON DUPLICATE KEY UPDATE email = VALUES(email), display_name = VALUES(display_name), "
                 "avatar_url = VALUES(avatar_url), last_login_at = CURRENT_TIMESTAMP, "
-                "role = IF(role = 'admin' OR VALUES(role) = 'admin', 'admin', 'user')",
+                f"role = {role_update}",
                 (
                     str(claims["sub"]),
                     email,

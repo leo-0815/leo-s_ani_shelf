@@ -78,30 +78,29 @@ from .repository import (
 
 WEB_ROOT = ROOT / "web"
 _INSTANCE_LOCK: Any = None
-_HEALTH_CACHE: tuple[tuple[Any, ...], float, bool, dict[str, Any]] | None = None
+_HEALTH_CACHE: tuple[tuple[Any, ...], float, bool] | None = None
 _HEALTH_CACHE_LOCK = Lock()
 
 
-def _database_health(settings: Any) -> tuple[bool, dict[str, Any]]:
+def _database_health(settings: Any) -> bool:
     """Cache Render's frequent readiness probe without creating repeated TLS sessions."""
     global _HEALTH_CACHE
     key = (settings.db_host, settings.db_port, settings.db_name, settings.db_user)
     now = monotonic()
     with _HEALTH_CACHE_LOCK:
         if _HEALTH_CACHE:
-            cached_key, expires_at, ok, payload = _HEALTH_CACHE
+            cached_key, expires_at, ok = _HEALTH_CACHE
             if cached_key == key and now < expires_at:
-                return ok, dict(payload)
+                return ok
         try:
-            payload = ping()
+            ping()
             ok = True
             ttl = settings.health_cache_seconds
-        except Exception as exc:
-            payload = {"message": str(exc)}
+        except Exception:
             ok = False
             ttl = min(settings.health_cache_seconds, 2)
-        _HEALTH_CACHE = (key, now + ttl, ok, dict(payload))
-        return ok, payload
+        _HEALTH_CACHE = (key, now + ttl, ok)
+        return ok
 
 
 def _clear_health_cache() -> None:
@@ -1033,9 +1032,8 @@ class Handler(BaseHTTPRequestHandler):
                 HTTPStatus.SERVICE_UNAVAILABLE,
             )
             return
-        ok, info = _database_health(settings)
-        if ok:
-            self._json({"ok": True, "configured": True, **info})
+        if _database_health(settings):
+            self._json({"ok": True, "configured": True})
         else:
             self._json(
                 {"ok": False, "configured": True, "message": "資料庫暫時無法連線"},
