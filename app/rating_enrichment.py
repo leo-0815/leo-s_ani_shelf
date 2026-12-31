@@ -32,6 +32,25 @@ CREATE TABLE IF NOT EXISTS book_rating_checks (
 
 # Old completed age checks receive one BL inspection; age proof versions stay unchanged.
 CHECK_VERSIONS = {code: version + "_bl1" for code, version in PARSER_VERSIONS.items()}
+LOCAL_SYNC_ONLY_HINT = "僅供本機版 main 使用；雲端分支（cloud/deployment）不包含本機同步用戶端。"
+
+
+class LocalSyncOnlyError(RuntimeError):
+    """Raised when local-only catalog sync flags are used on the cloud branch."""
+
+
+def _load_local_sync_client(
+    *,
+    require_upload_fields: bool = False,
+    option_label: str = "--sync",
+) -> tuple[Any, Any]:
+    from . import catalog_sync
+
+    client_cls = getattr(catalog_sync, "CatalogSyncClient", None)
+    upload_fields = getattr(catalog_sync, "UPLOAD_FIELDS", None)
+    if client_cls is None or (require_upload_fields and upload_fields is None):
+        raise LocalSyncOnlyError(f"{option_label} {LOCAL_SYNC_ONLY_HINT}")
+    return client_cls, upload_fields
 
 
 def candidates(limit: int, keys: list[str] | None = None, *, dry_run: bool = False,
@@ -162,6 +181,8 @@ def run_enrichment(*, minutes: float = 30, limit: int = 0, keys: list[str] | Non
         raise ValueError("Unsupported publisher")
     if minutes < 0 or limit < 0 or pause_seconds < 0 or not 1 <= batch_size <= 10:
         raise ValueError("Invalid time, count, pause or batch size")
+    if sync:
+        _load_local_sync_client(require_upload_fields=True, option_label="--sync")
     if dry_run and not limit:
         limit = 10
     if dry_run:
@@ -220,8 +241,11 @@ def finish(counts: dict, outgoing: list[dict], sync: bool) -> dict:
     if sync:
         # Durable outbox: a failed POST is retried on the next run, even though
         # its book is no longer unknown and thus no longer a crawl candidate.
-        from .catalog_sync import CatalogSyncClient, UPLOAD_FIELDS
-        client = CatalogSyncClient()
+        client_cls, upload_fields = _load_local_sync_client(
+            require_upload_fields=True,
+            option_label="--sync",
+        )
+        client = client_cls()
         while True:
             with transaction() as connection:
                 with connection.cursor() as cursor:
@@ -234,7 +258,7 @@ def finish(counts: dict, outgoing: list[dict], sync: bool) -> dict:
             if not outgoing:
                 break
             items = [{field: (row[field].isoformat() if hasattr(row.get(field),"isoformat") else row.get(field))
-                      for field in UPLOAD_FIELDS} for row in outgoing]
+                      for field in upload_fields} for row in outgoing]
             result = client._request("POST","/api/catalog-sync/books",{"items":items})
             if int(result.get('accepted',0)) != len(items):
                 raise RuntimeError('Rating upload incomplete; checkpoints kept for retry')
@@ -260,12 +284,25 @@ def main() -> None:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--sync", action="store_true")
     args = parser.parse_args()
+    unsupported_options: list[str] = []
+    if args.preflight != "none":
+        unsupported_options.append("--preflight")
+    if args.sync:
+        unsupported_options.append("--sync")
+    if unsupported_options:
+        try:
+            _load_local_sync_client(
+                require_upload_fields=args.sync,
+                option_label="、".join(unsupported_options),
+            )
+        except LocalSyncOnlyError as exc:
+            parser.exit(2, f"{exc}\n")
     if not args.dry_run:
         from .db import ensure_schema
         ensure_schema()
     if args.preflight != "none":
-        from .catalog_sync import CatalogSyncClient
-        client = CatalogSyncClient()
+        client_cls, _ = _load_local_sync_client(option_label="--preflight")
+        client = client_cls()
         comparison = client.compare()  # Includes canonical sync-hash version validation.
         print(json.dumps({key: len(value) if isinstance(value, list) else value
                           for key, value in comparison.items()}, ensure_ascii=False), flush=True)

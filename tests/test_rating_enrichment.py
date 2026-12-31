@@ -64,3 +64,98 @@ class RatingEnrichmentTests(unittest.TestCase):
             self.assertEqual(r.finish(dict(uploaded=0),[],True)["uploaded"],1)
         self.assertTrue(any("uploaded_at=NOW()" in c.args[0] for c in cur.execute.call_args_list))
 
+    def test_cloud_cli_sync_and_preflight_exit_cleanly_without_import_error(self):
+        import io
+        import sys
+        from contextlib import redirect_stderr
+
+        if hasattr(catalog_sync, "CatalogSyncClient"):
+            self.skipTest("cloud branch guard only")
+
+        cases = [
+            (["ratings", "--sync"], "--sync"),
+            (["ratings", "--sync", "--dry-run"], "--sync"),
+            (["ratings", "--preflight", "compare"], "--preflight"),
+            (["ratings", "--preflight", "pull"], "--preflight"),
+            (["ratings", "--preflight", "compare", "--sync"], "--preflight、--sync"),
+        ]
+        for argv, expected_flag in cases:
+            with self.subTest(argv=argv):
+                stderr = io.StringIO()
+                with patch.object(sys, "argv", argv), \
+                     patch("app.db.ensure_schema") as ensure_schema, \
+                     patch.object(r, "run_enrichment") as run_enrichment, \
+                     redirect_stderr(stderr):
+                    with self.assertRaises(SystemExit) as ctx:
+                        r.main()
+                self.assertEqual(ctx.exception.code, 2)
+                message = stderr.getvalue()
+                self.assertIn(expected_flag, message)
+                self.assertIn("本機版 main", message)
+                self.assertNotIn("ImportError", message)
+                ensure_schema.assert_not_called()
+                run_enrichment.assert_not_called()
+
+    def test_cloud_programmatic_sync_raises_local_sync_only_error_not_import_error(self):
+        if hasattr(catalog_sync, "CatalogSyncClient"):
+            self.skipTest("cloud branch guard only")
+
+        with self.assertRaises(r.LocalSyncOnlyError) as run_ctx:
+            r.run_enrichment(limit=1, sync=True, pause_seconds=0)
+        self.assertIsInstance(run_ctx.exception, RuntimeError)
+        self.assertNotIsInstance(run_ctx.exception, ImportError)
+        self.assertIn("本機版 main", str(run_ctx.exception))
+
+        with self.assertRaises(r.LocalSyncOnlyError):
+            r.run_enrichment(limit=1, sync=True, dry_run=True, pause_seconds=0)
+
+        with self.assertRaises(r.LocalSyncOnlyError) as finish_ctx:
+            r.finish(dict(uploaded=0), [], True)
+        self.assertIn("本機版 main", str(finish_ctx.exception))
+
+    def test_anishelf_cli_ratings_sync_and_preflight_subprocess_hint(self):
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        if hasattr(catalog_sync, "CatalogSyncClient"):
+            self.skipTest("cloud branch guard only")
+
+        root = Path(__file__).resolve().parents[1]
+        for flag_args, expected_flag in (
+            (["--sync"], "--sync"),
+            (["--preflight", "compare"], "--preflight"),
+            (["--preflight", "pull"], "--preflight"),
+        ):
+            with self.subTest(flag_args=flag_args):
+                proc = subprocess.run(
+                    [sys.executable, str(root / "anishelf.py"), "ratings", *flag_args],
+                    cwd=str(root),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=20,
+                )
+                self.assertEqual(proc.returncode, 2)
+                self.assertIn(expected_flag, proc.stderr)
+                self.assertIn("本機版 main", proc.stderr)
+                self.assertNotIn("ImportError", proc.stderr)
+                self.assertNotIn("Traceback", proc.stderr)
+
+    def test_local_sync_client_flow_remains_compatible_when_present(self):
+        import sys
+
+        fake_client = MagicMock()
+        fake_client.compare.return_value = {"same": 1, "different": []}
+        fake_client_cls = MagicMock(return_value=fake_client)
+        with patch.object(catalog_sync, "CatalogSyncClient", fake_client_cls, create=True), \
+             patch.object(catalog_sync, "UPLOAD_FIELDS", ("publisher_code", "source_key"), create=True), \
+             patch.object(sys, "argv", ["ratings", "--preflight", "compare", "--sync", "--dry-run", "--limit", "1"]), \
+             patch.object(r, "run_enrichment", return_value={"checked": 0, "uploaded": 0}) as run_enrichment:
+            r.main()
+        fake_client_cls.assert_called_once_with()
+        fake_client.compare.assert_called_once_with()
+        run_enrichment.assert_called_once()
+        self.assertTrue(run_enrichment.call_args.kwargs["sync"])
+

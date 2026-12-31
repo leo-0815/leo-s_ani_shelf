@@ -178,18 +178,41 @@ def upsert_book(record: BookRecord, *, change_origin: str = "crawler") -> str:
                 write_data["source_key"] = existing["source_key"]
             write_data["source_hash"] = book_content_hash(write_data)
             if existing["source_hash"] == write_data["source_hash"]:
+                from .release_dates import parse_checked_at
+
                 cursor.execute(
                     "UPDATE books SET last_seen_at = CURRENT_TIMESTAMP, release_checked_at = %s, "
                     "rating_checked_at = %s, rating_parser_version = %s, bl_category = %s WHERE id = %s",
                     (write_data.get("release_checked_at"), write_data.get("rating_checked_at"),
                      write_data.get("rating_parser_version"), write_data.get("bl_category"), existing["id"]),
                 )
-                confirmation_changed = any(existing.get(field) != write_data.get(field)
-                                           for field in ("rating_checked_at", "rating_parser_version", "bl_category"))
-                if confirmation_changed:
-                    _record_catalog_change(cursor, int(existing["id"]), "rating",
-                                           write_data["source_hash"], change_origin,
-                                           ("rating_confirmation",))
+                rating_confirmation_changed = any(
+                    existing.get(field) != write_data.get(field)
+                    for field in ("rating_checked_at", "rating_parser_version", "bl_category")
+                )
+                release_confirmation_changed = (
+                    parse_checked_at(existing.get("release_checked_at"))
+                    != parse_checked_at(write_data.get("release_checked_at"))
+                )
+                if rating_confirmation_changed or release_confirmation_changed:
+                    confirmation_fields: list[str] = []
+                    if rating_confirmation_changed:
+                        confirmation_fields.append("rating_confirmation")
+                    if release_confirmation_changed:
+                        confirmation_fields.append("release_checked_at")
+                    change_type = (
+                        "rating"
+                        if rating_confirmation_changed and not release_confirmation_changed
+                        else "updated"
+                    )
+                    _record_catalog_change(
+                        cursor,
+                        int(existing["id"]),
+                        change_type,
+                        write_data["source_hash"],
+                        change_origin,
+                        confirmation_fields,
+                    )
                 return "unchanged"
 
             for field in HISTORY_FIELDS:
@@ -1457,43 +1480,188 @@ def export_catalog(
     }
 
 
+def _migrate_followed_series_in_tx(
+    cursor: Any,
+    approved_aliases: dict[tuple[int, str], tuple[str, str]],
+    book_key_remaps: dict[tuple[int, str, str], set[tuple[str, str]]],
+) -> int:
+    cursor.execute(
+        "SELECT fs.user_id, fs.publisher_id, fs.series_title, fs.normalized_series, "
+        "fs.follow_scope, fs.media_type, fs.created_at, p.code AS publisher_code "
+        "FROM followed_series fs JOIN publishers p ON p.id = fs.publisher_id "
+        "FOR UPDATE"
+    )
+    migrated = 0
+    for row in cursor.fetchall():
+        publisher_id = int(row["publisher_id"])
+        publisher_code = str(row["publisher_code"])
+        media_type = str(row["media_type"])
+        old_key = str(row["normalized_series"])
+        old_title = str(row["series_title"] or "")
+
+        computed_key = series_key(old_title, publisher_code)
+        computed_title = canonical_series_title(old_title, publisher_code) or old_title
+
+        if computed_key and (publisher_id, computed_key) in approved_aliases:
+            target_key, alias_title = approved_aliases[(publisher_id, computed_key)]
+            target_title = alias_title or computed_title
+        elif (publisher_id, old_key) in approved_aliases:
+            target_key, alias_title = approved_aliases[(publisher_id, old_key)]
+            target_title = alias_title or computed_title
+        elif computed_key:
+            target_key = computed_key
+            target_title = computed_title
+        else:
+            target_key = old_key
+            target_title = old_title
+
+        if target_key == old_key:
+            remapped = book_key_remaps.get((publisher_id, media_type, old_key))
+            if remapped:
+                unique_keys = {key for key, _title in remapped}
+                if len(unique_keys) == 1:
+                    sole_key = next(iter(unique_keys))
+                    if sole_key and sole_key != old_key:
+                        target_key = sole_key
+                        candidate_titles = sorted(title for _key, title in remapped if title)
+                        if candidate_titles:
+                            target_title = candidate_titles[0]
+
+        target_key = target_key[:190]
+        target_title = (target_title or old_title)[:500]
+        if not target_key or (target_key == old_key and target_title == old_title):
+            continue
+
+        if target_key == old_key:
+            cursor.execute(
+                "UPDATE followed_series SET series_title = %s "
+                "WHERE user_id = %s AND publisher_id = %s "
+                "AND normalized_series = %s AND media_type = %s",
+                (target_title, row["user_id"], publisher_id, old_key, media_type),
+            )
+        else:
+            created_at = row.get("created_at") or datetime.utcnow().replace(microsecond=0)
+            cursor.execute(
+                "INSERT INTO followed_series "
+                "(user_id, publisher_id, series_title, normalized_series, follow_scope, media_type, created_at) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s) "
+                "ON DUPLICATE KEY UPDATE "
+                "series_title = VALUES(series_title), "
+                "follow_scope = IF(follow_scope = 'all' OR VALUES(follow_scope) = 'all', 'all', 'future'), "
+                "created_at = LEAST(created_at, VALUES(created_at))",
+                (
+                    row["user_id"],
+                    publisher_id,
+                    target_title,
+                    target_key,
+                    row.get("follow_scope") or "future",
+                    media_type,
+                    created_at,
+                ),
+            )
+            cursor.execute(
+                "DELETE FROM followed_series WHERE user_id = %s AND publisher_id = %s "
+                "AND normalized_series = %s AND media_type = %s",
+                (row["user_id"], publisher_id, old_key, media_type),
+            )
+        migrated += 1
+    return migrated
+
+
 def rebuild_book_metadata() -> int:
-    """Recalculate lightweight title-derived fields after parser improvements."""
+    """Recalculate lightweight title-derived fields, hashes, and followed series atomically."""
     with transaction() as connection:
         with connection.cursor() as cursor:
             cursor.execute(
-                "SELECT b.id, b.title, b.series_title, p.code AS publisher_code FROM books b "
-                "JOIN publishers p ON p.id = b.publisher_id"
+                "SELECT publisher_id, alias_key, canonical_title, canonical_key "
+                "FROM series_aliases WHERE approved = TRUE"
+            )
+            approved_aliases = {
+                (int(alias["publisher_id"]), str(alias["alias_key"])): (
+                    str(alias["canonical_key"]),
+                    str(alias.get("canonical_title") or ""),
+                )
+                for alias in cursor.fetchall()
+            }
+            cursor.execute(
+                "SELECT b.*, p.code AS publisher_code FROM books b "
+                "JOIN publishers p ON p.id = b.publisher_id ORDER BY b.id FOR UPDATE"
             )
             rows = cursor.fetchall()
-            values = [
-                (
-                    canonical_series_title(
-                        row["series_title"] or infer_series_title(row["title"]),
-                        row["publisher_code"],
-                    ),
-                    series_key(
-                        row["series_title"] or infer_series_title(row["title"]),
-                        row["publisher_code"],
-                    ),
-                    extract_volume(row["title"]),
-                    detect_edition(row["title"]),
-                    row["id"],
+            book_updates: list[tuple[Any, ...]] = []
+            change_records: list[tuple[int, str, list[str]]] = []
+            book_key_remaps: dict[tuple[int, str, str], set[tuple[str, str]]] = {}
+
+            for row in rows:
+                publisher_id = int(row["publisher_id"])
+                publisher_code = str(row["publisher_code"])
+                raw_series = row["series_title"] or infer_series_title(row["title"])
+                new_series_title = canonical_series_title(raw_series, publisher_code) or None
+                new_series_key = series_key(raw_series, publisher_code) or None
+                if new_series_key:
+                    alias_target = approved_aliases.get((publisher_id, new_series_key))
+                    if alias_target:
+                        new_series_key = alias_target[0]
+                new_volume = extract_volume(row["title"])
+                new_edition = detect_edition(row["title"])
+
+                payload = {field: row.get(field) for field in BOOK_FIELDS}
+                payload["publisher_code"] = publisher_code
+                payload["source_key"] = row["source_key"]
+                payload["series_title"] = new_series_title
+                payload["series_key"] = new_series_key
+                payload["volume_label"] = new_volume
+                payload["edition_type"] = new_edition
+                new_source_hash = book_content_hash(payload)
+
+                old_series_key = str(row.get("series_key") or "")
+                if old_series_key:
+                    remap_bucket = book_key_remaps.setdefault(
+                        (publisher_id, str(row["media_type"]), old_series_key),
+                        set(),
+                    )
+                    remap_bucket.add((str(new_series_key or ""), str(new_series_title or "")))
+
+                updated_fields = {
+                    "series_title": new_series_title,
+                    "series_key": new_series_key,
+                    "volume_label": new_volume,
+                    "edition_type": new_edition,
+                    "source_hash": new_source_hash,
+                }
+                changed_fields = [
+                    field for field, value in updated_fields.items() if row.get(field) != value
+                ]
+                if changed_fields:
+                    book_updates.append(
+                        (
+                            new_series_title,
+                            new_series_key,
+                            new_volume,
+                            new_edition,
+                            new_source_hash,
+                            row["id"],
+                        )
+                    )
+                    change_records.append((int(row["id"]), new_source_hash, changed_fields))
+
+            if book_updates:
+                cursor.executemany(
+                    "UPDATE books SET series_title = %s, series_key = %s, "
+                    "volume_label = %s, edition_type = %s, source_hash = %s WHERE id = %s",
+                    book_updates,
                 )
-                for row in rows
-            ]
-            cursor.executemany(
-                "UPDATE books SET series_title = %s, series_key = %s, volume_label = %s, edition_type = %s "
-                "WHERE id = %s",
-                values,
-            )
-            cursor.execute(
-                "UPDATE books b JOIN series_aliases sa "
-                "ON sa.publisher_id = b.publisher_id AND sa.alias_key = b.series_key "
-                "SET b.series_key = sa.canonical_key WHERE sa.approved = TRUE "
-                "AND b.series_key <> sa.canonical_key"
-            )
-    return len(values)
+                for book_id, new_source_hash, changed_fields in change_records:
+                    _record_catalog_change(
+                        cursor,
+                        book_id,
+                        "updated",
+                        new_source_hash,
+                        "manual",
+                        changed_fields,
+                    )
+            _migrate_followed_series_in_tx(cursor, approved_aliases, book_key_remaps)
+    return len(rows)
 
 
 def known_source_keys(source_code: str) -> set[str]:

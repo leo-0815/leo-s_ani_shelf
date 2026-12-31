@@ -126,6 +126,77 @@ class ReleaseSqlTests(unittest.TestCase):
         self.assertEqual(upsert_book(replace(checked, release_checked_at=datetime(2026,10,8))), "unchanged")
         self.assertEqual(self.dates(), 1)
         self.assertEqual(self.one()["release_checked_at"], datetime(2026,10,8))
+
+    def test_same_date_release_checked_at_advance_emits_catalog_change(self):
+        from app.release_display import release_display
+
+        checked = replace(
+            self.base,
+            release_date=date(2026, 12, 28),
+            release_date_source="product",
+            release_checked_at=datetime(2026, 12, 20, 0, 0),
+        )
+        self.assertEqual(upsert_book(checked), "updated")
+        before_hash = self.one()["source_hash"]
+        before_sync_hash = catalog_sync_hash(checked.prepared())
+        self.assertEqual(
+            release_display(self.one(), now=datetime(2026, 12, 28, 12, 0))["release_display_status"],
+            "pending_confirmation",
+        )
+        before_changes = self.db.execute("SELECT COUNT(*) FROM catalog_changes").fetchone()[0]
+
+        confirmed = replace(checked, release_checked_at=datetime(2026, 12, 28, 2, 0))
+        self.assertEqual(upsert_book(confirmed), "unchanged")
+        self.assertEqual(self.one()["source_hash"], before_hash)
+        self.assertEqual(catalog_sync_hash(confirmed.prepared()), before_sync_hash)
+        self.assertEqual(self.one()["release_checked_at"], datetime(2026, 12, 28, 2, 0))
+        self.assertEqual(
+            release_display(self.one(), now=datetime(2026, 12, 28, 12, 0))["release_display_status"],
+            "date_confirmed",
+        )
+        changes = [
+            dict(r)
+            for r in self.db.execute("SELECT * FROM catalog_changes ORDER BY id").fetchall()
+        ]
+        self.assertEqual(len(changes), before_changes + 1)
+        self.assertEqual(changes[-1]["change_type"], "updated")
+        self.assertEqual(changes[-1]["change_origin"], "crawler")
+        self.assertEqual(changes[-1]["source_hash"], before_hash)
+        self.assertEqual(changes[-1]["changed_fields"], "release_checked_at")
+
+        # Re-upserting the same or older confirmation timestamp emits no extra change.
+        self.assertEqual(upsert_book(confirmed), "unchanged")
+        self.assertEqual(upsert_book(checked), "unchanged")
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM catalog_changes").fetchone()[0], len(changes))
+
+    def test_combined_rating_and_release_confirmation_records_both_fields(self):
+        checked = replace(
+            self.base,
+            release_date=date(2026, 12, 28),
+            release_date_source="product",
+            release_checked_at=datetime(2026, 12, 20, 0, 0),
+            content_rating="general",
+            rating_raw="普遍級",
+            rating_source="publisher",
+            rating_confidence=100,
+            rating_checked_at=datetime(2026, 12, 20, 0, 0),
+            rating_parser_version="test_v1",
+        )
+        self.assertEqual(upsert_book(checked), "updated")
+        before_changes = self.db.execute("SELECT COUNT(*) FROM catalog_changes").fetchone()[0]
+        both = replace(
+            checked,
+            release_checked_at=datetime(2026, 12, 28, 2, 0),
+            rating_checked_at=datetime(2026, 12, 28, 2, 0),
+        )
+        self.assertEqual(upsert_book(both), "unchanged")
+        changes = [
+            dict(r)
+            for r in self.db.execute("SELECT * FROM catalog_changes ORDER BY id").fetchall()
+        ]
+        self.assertEqual(len(changes), before_changes + 1)
+        self.assertEqual(changes[-1]["change_type"], "updated")
+        self.assertEqual(changes[-1]["changed_fields"], "rating_confirmation,release_checked_at")
     def test_old_schedule_and_old_local_upload_cannot_undo_verified_date(self):
         checked = replace(self.base, release_date=date(2030,10,12), release_date_source="product",
                           release_checked_at=datetime(2026,10,7))
